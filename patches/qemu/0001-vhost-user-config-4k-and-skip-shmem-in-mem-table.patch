@@ -1,0 +1,42 @@
+diff --git a/hw/virtio/vhost-user.c b/hw/virtio/vhost-user.c
+index 402d960..d9ba807 100644
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -49,9 +49,11 @@
+ #define VHOST_USER_MAX_RAM_SLOTS 512
+ 
+ /*
+- * Maximum size of virtio device config space
++ * Maximum size of virtio device config space. desklab: was 256; the
++ * vhost-user spec sets no limit, virtio-pci gives device config a 4 KiB
++ * region, and virtio-nvgpu's config is 4024 bytes.
+  */
+-#define VHOST_USER_MAX_CONFIG_SIZE 256
++#define VHOST_USER_MAX_CONFIG_SIZE 4096
+ 
+ #define VHOST_USER_PROTOCOL_FEATURE_MASK ((1 << VHOST_USER_PROTOCOL_F_MAX) - 1)
+ 
+diff --git a/hw/virtio/vhost.c b/hw/virtio/vhost.c
+index 189ac54..3194247 100644
+--- a/hw/virtio/vhost.c
++++ b/hw/virtio/vhost.c
+@@ -687,6 +687,19 @@ static bool vhost_section(struct vhost_dev *dev, MemoryRegionSection *section)
+ {
+     MemoryRegion *mr = section->mr;
+ 
++    /*
++     * desklab: a VIRTIO Shared Memory mapping was placed by the back-end
++     * (SHMEM_MAP), which already has that memory; listing it in the mem
++     * table only spends memslots (ENOBUFS after a few mappings) and makes
++     * every map/unmap a SET_MEM_TABLE round trip, which deadlocks a back-end
++     * that waits for the SHMEM_MAP ack.
++     */
++    if (object_dynamic_cast(memory_region_owner(mr),
++                            TYPE_VIRTIO_SHARED_MEMORY_MAPPING)) {
++        trace_vhost_reject_section(mr->name, 3);
++        return false;
++    }
++
+     if (memory_region_is_ram(mr) && !memory_region_is_rom(mr)) {
+         uint8_t dirty_mask = memory_region_get_dirty_log_mask(mr);
+         uint8_t handled_dirty;

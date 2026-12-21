@@ -1,0 +1,48 @@
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 0960b58..a290101 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -81,6 +81,35 @@ fn disable_idle_exits(vm_fd: &VmFd) {
+     }
+ }
+ 
++/// Make KVM honour the guest's PAT on Intel (desklab patch).
++///
++/// With the default `KVM_X86_QUIRK_IGNORE_GUEST_PAT`, VMX maps RAM-backed guest
++/// memory write-back whatever the guest's page tables say. A GPU mapping the
++/// guest asked for write-combined -- pushbuffers, GPFIFOs, semaphores in NVIDIA
++/// sysmem allocated non-snooped -- then stays in the CPU cache where the GPU
++/// never sees it: work is submitted, never completes, and the user-mode driver
++/// reports VK_ERROR_DEVICE_LOST. AMD (SVM) always honours guest PAT, which is
++/// why this only shows up on Intel hosts. Same as QEMU's honor-guest-pat=auto.
++fn honor_guest_pat(vm_fd: &VmFd) {
++    use kvm_bindings::kvm_enable_cap;
++    const KVM_CAP_DISABLE_QUIRKS2: u32 = 213;
++    const KVM_X86_QUIRK_IGNORE_GUEST_PAT: u64 = 1 << 9;
++    let quirks = vm_fd.check_extension_raw(KVM_CAP_DISABLE_QUIRKS2.into());
++    if (quirks as u64) & KVM_X86_QUIRK_IGNORE_GUEST_PAT == 0 {
++        log::warn!("guest PAT: this host cannot disable the ignore-guest-PAT quirk");
++        return;
++    }
++    let mut cap = kvm_enable_cap {
++        cap: KVM_CAP_DISABLE_QUIRKS2,
++        ..Default::default()
++    };
++    cap.args[0] = KVM_X86_QUIRK_IGNORE_GUEST_PAT;
++    match vm_fd.enable_cap(&cap) {
++        Ok(()) => log::info!("guest PAT: honoured (ignore-guest-PAT quirk disabled)"),
++        Err(e) => log::warn!("guest PAT: could not disable the quirk: {e}"),
++    }
++}
++
+ impl Vm {
+     pub fn new(
+         machine: &crate::config::MachineConfig,
+@@ -93,6 +122,7 @@ impl Vm {
+         let vm_fd = Arc::new(kvm.create_vm().context("Failed to create VM")?);
+ 
+         // Before any vCPU exists: KVM refuses the capability once one does.
++        honor_guest_pat(&vm_fd);
+         if machine.dedicated {
+             disable_idle_exits(&vm_fd);
+         }

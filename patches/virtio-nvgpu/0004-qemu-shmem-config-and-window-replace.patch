@@ -1,0 +1,214 @@
+diff --git a/device/bin/vhost-user-nvgpu.rs b/device/bin/vhost-user-nvgpu.rs
+index 26eaf05..1880917 100644
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -33,7 +33,8 @@ use device::virtio::{NUM_QUEUES, QUEUE_SIZE, VIRTIO_ID_GPU_NV, VirtioGpuNvConfig
+ use protocol::messages::{MsgHeader, MsgType};
+ use std::os::fd::{BorrowedFd, RawFd};
+ use vhost::vhost_user::message::{
+-    VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
++    VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures, VhostUserShMemConfig,
++    VhostUserVirtioFeatures,
+ };
+ use vhost::vhost_user::{Backend, VhostUserFrontendReqHandler};
+ use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT};
+@@ -115,7 +116,47 @@ impl device::guestmem::GuestRam for VhostGuestRam {
+     }
+ }
+ 
+-struct VhostWindow(Backend);
++// desklab: the device code treats `place` as "replace whatever is there", as
++// nesbox's mapper does (MAP_FIXED). QEMU instead refuses a SHMEM_MAP that
++// overlaps a live mapping and only unmaps an exact (offset, len) it mapped. So
++// the transport remembers its live mappings, and both `place` and `withdraw`
++// first unmap every live mapping that overlaps the range.
++struct VhostWindow {
++    backend: Backend,
++    live: Mutex<std::collections::BTreeMap<u64, u64>>,
++}
++
++impl VhostWindow {
++    fn new(backend: Backend) -> Self {
++        Self { backend, live: Mutex::new(std::collections::BTreeMap::new()) }
++    }
++
++    /// Unmap every live mapping that overlaps `[off, off + len)`.
++    fn clear(&self, live: &mut std::collections::BTreeMap<u64, u64>, off: u64, len: u64) -> device::error::Result<()> {
++        let end = off.saturating_add(len);
++        let hits: Vec<(u64, u64)> = live
++            .range(..end)
++            .filter(|&(&o, &l)| o.saturating_add(l) > off)
++            .map(|(&o, &l)| (o, l))
++            .collect();
++        for (o, l) in hits {
++            let req = VhostUserMMap {
++                shmid: NV_SHM_ID,
++                padding: [0; 7],
++                fd_offset: 0,
++                shm_offset: o,
++                len: l,
++                flags: 0,
++            };
++            live.remove(&o);
++            self.backend
++                .shmem_unmap(&req)
++                .map(|_| ())
++                .map_err(device::error::DeviceError::Io)?;
++        }
++        Ok(())
++    }
++}
+ 
+ impl WindowPlacer for VhostWindow {
+     fn place(
+@@ -126,6 +167,8 @@ impl WindowPlacer for VhostWindow {
+         fd_offset: u64,
+         writable: bool,
+     ) -> device::error::Result<()> {
++        let mut live = self.live.lock().unwrap();
++        self.clear(&mut live, shm_offset, len)?;
+         let req = VhostUserMMap {
+             shmid: NV_SHM_ID,
+             padding: [0; 7],
+@@ -141,25 +184,17 @@ impl WindowPlacer for VhostWindow {
+         // SAFETY: the descriptor is owned by the handle table for the whole of
+         // this call, and is only borrowed to be sent.
+         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+-        self.0
++        self.backend
+             .shmem_map(&req, &borrowed)
+             .map(|_| ())
+-            .map_err(device::error::DeviceError::Io)
++            .map_err(device::error::DeviceError::Io)?;
++        live.insert(shm_offset, len);
++        Ok(())
+     }
+ 
+     fn withdraw(&self, shm_offset: u64, len: u64) -> device::error::Result<()> {
+-        let req = VhostUserMMap {
+-            shmid: NV_SHM_ID,
+-            padding: [0; 7],
+-            fd_offset: 0,
+-            shm_offset,
+-            len,
+-            flags: 0,
+-        };
+-        self.0
+-            .shmem_unmap(&req)
+-            .map(|_| ())
+-            .map_err(device::error::DeviceError::Io)
++        let mut live = self.live.lock().unwrap();
++        self.clear(&mut live, shm_offset, len)
+     }
+ 
+     fn place_pool(&self, offset: u64, len: u64, fd: RawFd, addr: u64) -> device::error::Result<()> {
+@@ -175,7 +210,7 @@ impl WindowPlacer for VhostWindow {
+         };
+         // SAFETY: as in `place`.
+         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+-        self.0
++        self.backend
+             .shmem_map(&req, &borrowed)
+             .map(|_| ())
+             .map_err(device::error::DeviceError::Io)
+@@ -190,7 +225,7 @@ impl WindowPlacer for VhostWindow {
+             len,
+             flags: 0,
+         };
+-        self.0
++        self.backend
+             .shmem_unmap(&req)
+             .map(|_| ())
+             .map_err(device::error::DeviceError::Io)
+@@ -777,6 +812,23 @@ impl VhostUserBackendMut for NvGpuBackend {
+             // the VMM's address space, not ours.
+             | VhostUserProtocolFeatures::BACKEND_REQ
+             | VhostUserProtocolFeatures::SHMEM
++            // desklab: so SHMEM_MAP waits for the VMM's ack. Without it the
++            // backend can answer the guest before QEMU has placed the
++            // mapping, and the guest touches an empty part of the BAR.
++            | VhostUserProtocolFeatures::REPLY_ACK
++    }
++
++    // desklab: QEMU's generic vhost-user device sizes its shared-memory BAR
++    // from GET_SHMEM_CONFIG (nesbox hardcodes the sizes instead). Only the
++    // window is published: the aperture needs pools at fixed host addresses,
++    // which QEMU cannot place, and it serves CUDA only. The guest driver
++    // treats a missing aperture as "no CUDA".
++    fn get_shmem_config(&self) -> std::io::Result<VhostUserShMemConfig> {
++        let window = self.nvidia.lock().unwrap().shm_total_size();
++        let mut sizes = [0u64; NV_SHM_ID as usize + 1];
++        sizes[NV_SHM_ID as usize] = window;
++        log::info!("shmem config: window (id {NV_SHM_ID}) {window} bytes, no aperture");
++        Ok(VhostUserShMemConfig::new(1, &sizes))
+     }
+ 
+     fn set_backend_req_fd(&mut self, backend: Backend) {
+@@ -784,7 +836,7 @@ impl VhostUserBackendMut for NvGpuBackend {
+         self.nvidia
+             .lock()
+             .unwrap()
+-            .set_window(Box::new(VhostWindow(backend)));
++            .set_window(Box::new(VhostWindow::new(backend)));
+     }
+ 
+     fn get_config(&self, offset: u32, size: u32) -> Vec<u8> {
+diff --git a/device/src/nvidia/mod.rs b/device/src/nvidia/mod.rs
+index 7320dd0..c37a7cd 100644
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -475,6 +475,16 @@ impl NvidiaBackend {
+         Self::with_shm(ShmAllocator::with_default_zones())
+     }
+ 
++    /// desklab: withdraw a freed region from the VMM's window. Failure is
++    /// logged, not returned: the region is being released either way.
++    pub(crate) fn withdraw_from_window(&self, region: &crate::shm::ShmRegion) {
++        if let Some(w) = self.window.as_ref() {
++            if let Err(e) = w.withdraw(region.offset, region.length) {
++                log::warn!("window: withdrawing {:#x}+{:#x}: {e}", region.offset, region.length);
++            }
++        }
++    }
++
+     /// Total SHM BAR size (for VMM config space).
+     pub fn shm_total_size(&self) -> u64 {
+         self.shm.total_size()
+@@ -823,6 +833,9 @@ impl NvidiaBackend {
+             .map(|e| e.region)
+             .collect();
+         for region in leftovers {
++            // desklab: take it out of the VMM's window too (QEMU keeps a mapping
++            // until told; nesbox's place() replaced it silently).
++            self.withdraw_from_window(&region);
+             if let Err(e) = self.shm.free(&region) {
+                 log::warn!(
+                     "teardown: SHM free of {:#x}+{:#x} failed: {}",
+diff --git a/device/src/nvidia/open.rs b/device/src/nvidia/open.rs
+index 3f57ab4..4e0a1bc 100644
+--- a/device/src/nvidia/open.rs
++++ b/device/src/nvidia/open.rs
+@@ -100,6 +100,9 @@ impl NvidiaBackend {
+                 entry.region.offset,
+                 entry.region.length
+             );
++            // desklab: take it out of the VMM's window too (QEMU keeps a mapping
++            // until told; nesbox's place() replaced it silently).
++            self.withdraw_from_window(&entry.region);
+             if let Err(e) = self.shm.free(&entry.region) {
+                 log::warn!("close handle={handle}: SHM free failed: {e}");
+             }
+diff --git a/device/src/nvidia/rm_fd.rs b/device/src/nvidia/rm_fd.rs
+index ce779b8..52ce456 100644
+--- a/device/src/nvidia/rm_fd.rs
++++ b/device/src/nvidia/rm_fd.rs
+@@ -434,6 +434,9 @@ impl NvidiaBackend {
+         if status == 0 {
+             // Host unmap succeeded -- restore the SHM backing and return the
+             // extent to its zone, so the space can serve a later mapping.
++            // desklab: take it out of the VMM's window too (QEMU keeps a mapping
++            // until told; nesbox's place() replaced it silently).
++            self.withdraw_from_window(&entry.region);
+             if let Err(e) = self.shm.free(&entry.region) {
+                 log::warn!("UNMAP_MEMORY: SHM free failed: {} (non-fatal)", e);
+             }

@@ -1,0 +1,955 @@
+diff --git a/device/bin/vhost-user-nvgpu.rs b/device/bin/vhost-user-nvgpu.rs
+index 1880917..8d94f81 100644
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -241,6 +241,8 @@ enum Watch {
+ struct EventControl {
+     tx: Option<Sender<Watch>>,
+     wake: Arc<EventFd>,
++    /// desklab: stops the present relay together with the pump.
++    relay_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+ }
+ 
+ impl EventControl {
+@@ -260,6 +262,9 @@ impl EventControl {
+ impl Drop for EventControl {
+     fn drop(&mut self) {
+         // Disconnect before waking, so the pump cannot miss shutdown.
++        if let Some(s) = &self.relay_stop {
++            s.store(true, std::sync::atomic::Ordering::Relaxed);
++        }
+         self.tx.take();
+         self.notify();
+     }
+@@ -284,6 +289,16 @@ fn push_event_no_kick(
+     vring: &VringRwLock,
+     mem: &GuestMemoryAtomic<GuestMemoryMmap>,
+     handle: u32,
++) -> bool {
++    push_bytes_no_kick(vring, mem, &event_ready_bytes(handle))
++}
++
++/// desklab: put any one message on the event queue (EventReady or
++/// PresentEvent). False when the guest has posted no buffer.
++fn push_bytes_no_kick(
++    vring: &VringRwLock,
++    mem: &GuestMemoryAtomic<GuestMemoryMmap>,
++    bytes: &[u8],
+ ) -> bool {
+     let guard = mem.memory();
+     let mut vr = vring.get_mut();
+@@ -303,7 +318,6 @@ fn push_event_no_kick(
+     let head = chain.head_index();
+     drop(vr);
+ 
+-    let bytes = event_ready_bytes(handle);
+     let mut written = 0usize;
+     for desc in chain {
+         if desc.is_write_only() {
+@@ -591,6 +605,65 @@ fn event_pump(
+     }
+ }
+ 
++/// desklab (Exp 2 Step 2): relay what the viewer says to the guest.
++///
++/// Waits on the viewer socket (and the listener, for a new viewer) and turns
++/// FRAME_DONE, RELEASE and PRESENTED into `PresentEvent` messages on the
++/// event queue as they arrive. It takes only the presenter's socket lock,
++/// never the backend's, which is held across guest ioctls. Events that meet a
++/// full queue wait here, in order, and are retried every millisecond.
++fn present_relay(
++    link: Arc<Mutex<device::present::ViewerLink>>,
++    stop: Arc<std::sync::atomic::AtomicBool>,
++    vring: VringRwLock,
++    mem: GuestMemoryAtomic<GuestMemoryMmap>,
++) {
++    use protocol::messages::PresentEventMsg;
++    let mut pending: VecDeque<device::present::GuestEvent> = VecDeque::new();
++    let mut last_full_warn = Instant::now() - Duration::from_secs(10);
++    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
++        let (lfd, vfd) = link.lock().unwrap().poll_fds();
++        let mut pfds = [
++            libc::pollfd { fd: lfd, events: libc::POLLIN, revents: 0 },
++            libc::pollfd { fd: vfd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
++        ];
++        // Short timeout: the fds can change under us (a new viewer), and the
++        // stop flag has no fd of its own.
++        let timeout = if pending.is_empty() { 50 } else { 1 };
++        unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
++        pending.extend(link.lock().unwrap().pump());
++        let mut pushed = 0usize;
++        while let Some(e) = pending.front() {
++            let m = PresentEventMsg {
++                hdr: MsgHeader::ok(MsgType::PresentEvent, 0),
++                kind: e.kind,
++                buffer_id: e.buffer_id,
++                seq: e.seq,
++                t_host_ns: e.t_host_ns,
++                refresh_ns: e.refresh_ns,
++                flags: e.flags,
++            };
++            // SAFETY: plain repr(C) integers; the wire form is its bytes.
++            let bytes = unsafe {
++                std::slice::from_raw_parts(&m as *const PresentEventMsg as *const u8, size_of::<PresentEventMsg>())
++            };
++            if !push_bytes_no_kick(&vring, &mem, bytes) {
++                if last_full_warn.elapsed() >= Duration::from_secs(5) {
++                    log::warn!("present relay: event_vq full, {} event(s) waiting", pending.len());
++                    last_full_warn = Instant::now();
++                }
++                break;
++            }
++            pending.pop_front();
++            pushed += 1;
++        }
++        if pushed > 0 {
++            let _ = vring.signal_used_queue();
++        }
++    }
++    log::info!("present relay: stopped");
++}
++
+ /// The queue the host posts events on. The guest posts empty buffers here and
+ /// the event pump fills them; nothing the guest sends on it is a request.
+ const EVENT_QUEUE: usize = 1;
+@@ -691,10 +764,23 @@ impl NvGpuBackend {
+                 }
+             };
+             let pump_wake = wake.clone();
++            // desklab: the present relay shares the event queue and its life.
++            let mut relay_stop = None;
++            if let Some(link) = self.nvidia.lock().expect("backend mutex").present_link() {
++                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++                let (s, v, m) = (stop.clone(), vring.clone(), mem.clone());
++                match std::thread::Builder::new()
++                    .name("nvgpu-present".into())
++                    .spawn(move || present_relay(link, s, v, m))
++                {
++                    Ok(_) => relay_stop = Some(stop),
++                    Err(e) => log::error!("present relay would not start: {e}"),
++                }
++            }
+             std::thread::Builder::new()
+                 .name("nvgpu-events".into())
+                 .spawn(move || event_pump(rx, pump_wake, vring, mem))
+-                .map(|_| self.watches = Some(EventControl { tx: Some(tx), wake }))
++                .map(|_| self.watches = Some(EventControl { tx: Some(tx), wake, relay_stop }))
+                 .unwrap_or_else(|e| log::error!("event pump would not start: {e}"));
+         }
+         let Some(tx) = self.watches.as_ref() else {
+@@ -1083,6 +1169,7 @@ mod tests {
+         let control = EventControl {
+             tx: Some(tx),
+             wake: wake.clone(),
++            relay_stop: None,
+         };
+         let (started, tid) = channel();
+         let pump_mem = mem.clone();
+@@ -1227,6 +1314,7 @@ mod tests {
+         let control = EventControl {
+             tx: Some(tx),
+             wake: wake.clone(),
++            relay_stop: None,
+         };
+         let (done, stopped) = channel();
+         let pump = std::thread::spawn(move || {
+@@ -1266,6 +1354,7 @@ mod tests {
+         let control = EventControl {
+             tx: Some(tx),
+             wake: wake.clone(),
++            relay_stop: None,
+         };
+         let (started, tid) = channel();
+         let pump = std::thread::spawn(move || {
+diff --git a/device/src/nvidia/mod.rs b/device/src/nvidia/mod.rs
+index c37a7cd..ef27c33 100644
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -451,15 +451,23 @@ impl NvidiaBackend {
+             return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::ENODEV);
+         };
+         match p.present(drm_fd, owner, &req) {
+-            Ok((buffer_id, exported)) => {
++            Ok((buffer_id, exported, viewer)) => {
++                let flags = if exported { protocol::messages::PRESENT_RESP_EXPORTED } else { 0 }
++                    | if viewer { protocol::messages::PRESENT_RESP_VIEWER } else { 0 };
+                 let mut off = self.write_hdr(resp_buf, owner, 0);
+-                off += write_struct(&mut resp_buf[off..], &PresentResp { buffer_id, flags: exported as u32 });
++                off += write_struct(&mut resp_buf[off..], &PresentResp { buffer_id, flags });
+                 off
+             }
+             Err(e) => self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, e.raw_os_error().unwrap_or(libc::EIO)),
+         }
+     }
+ 
++    /// desklab (Exp 2 Step 2): the presenter's socket side, for the thread
++    /// that relays viewer messages to the guest.
++    pub fn present_link(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::present::ViewerLink>>> {
++        self.presenter.as_ref().map(|p| p.link())
++    }
++
+     /// desklab: a host GEM handle the guest closed, or a whole file.
+     pub(super) fn present_forget(&mut self, owner: u32, host_handle: Option<u32>) {
+         if let Some(p) = self.presenter.as_mut() {
+@@ -692,7 +700,7 @@ impl NvidiaBackend {
+ 
+     pub fn teardown(&mut self) {
+         if let Some(p) = &self.presenter {
+-            log::info!("present: {:?}", p.stats);
++            log::info!("present: {:?}", p.stats());
+         }
+         log::info!(
+             "NvidiaBackend::teardown: video memory {} MiB in use, peak {} MiB, {} allocation(s) refused, limit {}",
+@@ -876,6 +884,7 @@ impl NvidiaBackend {
+                 MsgType::GetSysFiles => "get_sys_files",
+                 MsgType::EventReady => "event_ready",
+                 MsgType::Present => "present",
++                MsgType::PresentEvent => "present_event",
+             })
+             .or_insert(0) += 1;
+         // The handle travels in the header, not the payload -- every message
+@@ -894,8 +903,8 @@ impl NvidiaBackend {
+             MsgType::Present => self.handle_present(payload, resp_buf),
+             // Host to guest only. A guest that sends one is confused about the
+             // direction of the queue, and saying so beats serving it.
+-            MsgType::EventReady => {
+-                log::warn!("EventReady arrived from the guest; that message only travels outward");
++            MsgType::EventReady | MsgType::PresentEvent => {
++                log::warn!("{msg_type:?} arrived from the guest; that message only travels outward");
+                 self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::EINVAL)
+             }
+         }
+diff --git a/device/src/present.rs b/device/src/present.rs
+index 5aef069..3177be3 100644
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -11,16 +11,29 @@
+ //! the socket is bound before it is entered. A frame presented while no
+ //! viewer is connected is exported and counted, and still succeeds: the
+ //! guest's frame loop must not depend on whether anyone is watching.
++//!
++//! Step 2 (sync v1): what the viewer sends back -- FRAME_DONE, RELEASE,
++//! PRESENTED -- goes to the guest as `MsgType::PresentEvent`. The socket side
++//! lives in a `ViewerLink` behind its own lock, so the thread that relays
++//! those messages never waits on the backend's big lock (held across guest
++//! ioctls). `Presenter` keeps the export cache and is driven from requests.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::io;
+ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+ use std::path::Path;
++use std::sync::{Arc, Mutex};
+ 
+-use protocol::messages::{PresentPlane, PresentReq, PRESENT_MAX_PLANES};
++use protocol::messages::{
++    PresentPlane, PresentReq, PRESENT_EVENT_FRAME_DONE, PRESENT_EVENT_PRESENTED, PRESENT_EVENT_RELEASE,
++    PRESENT_EVENT_VIEWER_GONE, PRESENT_MAX_PLANES,
++};
+ 
+ // dlp message types (tools/present/dlp.h)
+ const DLP_HELLO: u32 = 1;
++const DLP_FRAME_DONE: u32 = 2;
++const DLP_RELEASE: u32 = 3;
++const DLP_PRESENTED: u32 = 4;
+ const DLP_IMPORT: u32 = 0x81;
+ const DLP_PRESENT: u32 = 0x82;
+ const DLP_DESTROY: u32 = 0x83;
+@@ -48,8 +61,6 @@ struct Exported {
+     id: u32,
+     fd: OwnedFd,
+     desc: Desc,
+-    /// IMPORT sent to the current viewer.
+-    sent: bool,
+ }
+ 
+ #[derive(Default, Debug, Clone, Copy)]
+@@ -59,14 +70,36 @@ pub struct PresentStats {
+     pub sent: u64,
+     pub no_viewer: u64,
+     pub viewer_busy: u64,
++    pub frame_done: u64,
++    pub releases: u64,
++    pub presented: u64,
++    pub deferred_destroys: u64,
+ }
+ 
+-pub struct Presenter {
++/// One message for the guest, in `PresentEventMsg` terms.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct GuestEvent {
++    pub kind: u32,
++    pub buffer_id: u32,
++    pub seq: u64,
++    pub t_host_ns: u64,
++    pub refresh_ns: u32,
++    pub flags: u32,
++}
++
++/// The viewer socket and what the current viewer holds. Shared between the
++/// request path (`Presenter`) and the event relay thread.
++pub struct ViewerLink {
+     listener: OwnedFd,
+     viewer: Option<OwnedFd>,
+-    /// Keyed by (owner's backend handle, host GEM handle).
+-    buffers: HashMap<(u32, u32), Exported>,
+-    next_id: u32,
++    /// Buffer ids IMPORTed to the current viewer.
++    imported: HashSet<u32>,
++    /// Presented to the current viewer and not yet released by it.
++    held: HashSet<u32>,
++    /// Closed by the guest while the viewer still held them: DESTROY goes
++    /// out on RELEASE, so the viewer never sees a PRESENT for a buffer it was
++    /// already told to forget.
++    doomed: HashSet<u32>,
+     pub stats: PresentStats,
+ }
+ 
+@@ -93,80 +126,113 @@ fn msg(ty: u32) -> Vec<u8> {
+     put32(&mut v, 0);
+     v
+ }
++fn get32(b: &[u8], o: usize) -> u32 {
++    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
++}
++fn get64(b: &[u8], o: usize) -> u64 {
++    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
++}
+ 
+-impl Presenter {
+-    /// Bind and listen on `path` (SOCK_SEQPACKET). Call before the sandbox.
+-    pub fn listen(path: &Path) -> io::Result<Self> {
+-        let _ = std::fs::remove_file(path);
++impl ViewerLink {
++    /// The fds worth waiting on: the listener, and the viewer if any.
++    pub fn poll_fds(&self) -> (RawFd, Option<RawFd>) {
++        (self.listener.as_raw_fd(), self.viewer.as_ref().map(|v| v.as_raw_fd()))
++    }
++
++    pub fn connected(&self) -> bool {
++        self.viewer.is_some()
++    }
++
++    fn accept(&mut self) {
++        if self.viewer.is_some() {
++            return;
++        }
+         let fd = unsafe {
+-            libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0)
++            libc::accept4(self.listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(),
++                          libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
+         };
+-        if fd < 0 {
+-            return Err(io::Error::last_os_error());
+-        }
+-        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
+-        let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+-        sa.sun_family = libc::AF_UNIX as _;
+-        let b = path.as_os_str().as_encoded_bytes();
+-        if b.len() >= sa.sun_path.len() {
+-            return Err(io::Error::other("present socket path too long"));
+-        }
+-        for (i, &c) in b.iter().enumerate() {
+-            sa.sun_path[i] = c as _;
++        if fd >= 0 {
++            log::info!("present: viewer connected");
++            self.viewer = Some(unsafe { OwnedFd::from_raw_fd(fd) });
++            self.imported.clear();
++            self.held.clear();
++            self.doomed.clear();
+         }
+-        let r = unsafe {
+-            libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_un>() as u32)
+-        };
+-        if r < 0 || unsafe { libc::listen(fd, 1) } < 0 {
+-            return Err(io::Error::last_os_error());
++    }
++
++    /// The viewer is gone: everything it held is free again, and the guest
++    /// must hear so, or it waits forever for a release.
++    fn drop_viewer(&mut self, why: &str, out: &mut Vec<GuestEvent>) {
++        log::info!("present: viewer went away ({why}); releasing {} buffer(s)", self.held.len());
++        self.viewer = None;
++        let t = now_ns();
++        for id in self.held.drain() {
++            out.push(GuestEvent { kind: PRESENT_EVENT_RELEASE, buffer_id: id, seq: 0, t_host_ns: t,
++                                  refresh_ns: 0, flags: PRESENT_EVENT_VIEWER_GONE });
+         }
+-        Ok(Self { listener, viewer: None, buffers: HashMap::new(), next_id: 0, stats: PresentStats::default() })
++        self.imported.clear();
++        self.doomed.clear();
++        // And a frame request, so a guest pacing on FRAME_DONE moves on.
++        out.push(GuestEvent { kind: PRESENT_EVENT_FRAME_DONE, buffer_id: 0, seq: 0, t_host_ns: t,
++                              refresh_ns: 0, flags: PRESENT_EVENT_VIEWER_GONE });
+     }
+ 
+-    /// Take a waiting viewer, and drain what the current one has sent. A new
+-    /// viewer gets every live buffer again before its first PRESENT.
+-    fn service(&mut self) {
+-        if self.viewer.is_none() {
+-            let fd = unsafe {
+-                libc::accept4(self.listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(),
+-                              libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
+-            };
+-            if fd >= 0 {
+-                log::info!("present: viewer connected");
+-                self.viewer = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+-                for b in self.buffers.values_mut() {
+-                    b.sent = false;
++    /// Accept a waiting viewer and drain what the current one sent, as guest
++    /// events. Never blocks.
++    pub fn pump(&mut self) -> Vec<GuestEvent> {
++        let mut out = Vec::new();
++        self.accept();
++        let Some(v) = self.viewer.as_ref().map(|v| v.as_raw_fd()) else { return out };
++        let mut buf = [0u8; 8192];
++        loop {
++            let n = unsafe { libc::recv(v, buf.as_mut_ptr() as *mut _, buf.len(), libc::MSG_DONTWAIT) };
++            if n == 0 {
++                self.drop_viewer("hang-up", &mut out);
++                break;
++            }
++            if n < 0 {
++                let e = io::Error::last_os_error();
++                if e.kind() != io::ErrorKind::WouldBlock {
++                    self.drop_viewer(&e.to_string(), &mut out);
+                 }
++                break;
+             }
+-        }
+-        // Step 1 reads nothing from the viewer but its hang-up. HELLO's
+-        // modifier list, FRAME_DONE and RELEASE become guest events in Step 2.
+-        let mut gone = false;
+-        if let Some(v) = &self.viewer {
+-            let mut buf = [0u8; 8192];
+-            loop {
+-                let n = unsafe { libc::recv(v.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len(), libc::MSG_DONTWAIT) };
+-                if n == 0 {
+-                    gone = true;
+-                    break;
++            let b = &buf[..n as usize];
++            if b.len() < 8 {
++                continue;
++            }
++            match get32(b, 0) {
++                DLP_HELLO if b.len() >= 16 => {
++                    log::info!("present: viewer HELLO, {} format/modifier pairs", get32(b, 12));
+                 }
+-                if n < 0 {
+-                    let e = io::Error::last_os_error();
+-                    if e.kind() != io::ErrorKind::WouldBlock {
+-                        gone = true;
++                DLP_FRAME_DONE if b.len() >= 16 => {
++                    self.stats.frame_done += 1;
++                    out.push(GuestEvent { kind: PRESENT_EVENT_FRAME_DONE, buffer_id: 0, seq: 0,
++                                          t_host_ns: get64(b, 8), refresh_ns: 0, flags: 0 });
++                }
++                DLP_RELEASE if b.len() >= 16 => {
++                    let id = get32(b, 8);
++                    self.stats.releases += 1;
++                    self.held.remove(&id);
++                    if self.doomed.remove(&id) {
++                        // The guest closed it already: tell the viewer now,
++                        // and nobody in the guest is waiting for it.
++                        self.destroy_now(id);
++                    } else {
++                        out.push(GuestEvent { kind: PRESENT_EVENT_RELEASE, buffer_id: id, seq: 0,
++                                              t_host_ns: now_ns(), refresh_ns: 0, flags: 0 });
+                     }
+-                    break;
+                 }
+-                if n >= 8 && u32::from_le_bytes(buf[0..4].try_into().unwrap()) == DLP_HELLO {
+-                    log::info!("present: viewer HELLO, {} format/modifier pairs",
+-                               if n >= 16 { u32::from_le_bytes(buf[12..16].try_into().unwrap()) } else { 0 });
++                DLP_PRESENTED if b.len() >= 32 => {
++                    self.stats.presented += 1;
++                    out.push(GuestEvent { kind: PRESENT_EVENT_PRESENTED, buffer_id: 0, seq: get64(b, 8),
++                                          t_host_ns: get64(b, 16), refresh_ns: get32(b, 24),
++                                          flags: get32(b, 28) });
+                 }
++                _ => {}
+             }
+         }
+-        if gone {
+-            log::info!("present: viewer went away");
+-            self.viewer = None;
+-        }
++        out
+     }
+ 
+     /// Send one packet to the viewer, with fds. False if it could not take it.
+@@ -197,12 +263,85 @@ impl Presenter {
+         if e.kind() == io::ErrorKind::WouldBlock {
+             self.stats.viewer_busy += 1;
+         } else {
+-            log::info!("present: viewer send failed ({e}); dropping it");
+-            self.viewer = None;
++            // The relay thread notices the hang-up and releases what it held.
++            log::info!("present: viewer send failed ({e})");
+         }
+         false
+     }
+ 
++    fn destroy_now(&mut self, id: u32) {
++        if self.imported.remove(&id) {
++            let mut v = msg(DLP_DESTROY);
++            put32(&mut v, id);
++            put32(&mut v, 0);
++            self.send(&finish(v), &[]);
++        }
++    }
++
++    /// The guest closed buffer `id`.
++    fn forget(&mut self, id: u32) {
++        if self.held.contains(&id) {
++            self.stats.deferred_destroys += 1;
++            self.doomed.insert(id);
++        } else {
++            self.destroy_now(id);
++        }
++    }
++}
++
++pub struct Presenter {
++    link: Arc<Mutex<ViewerLink>>,
++    /// Keyed by (owner's backend handle, host GEM handle).
++    buffers: HashMap<(u32, u32), Exported>,
++    next_id: u32,
++}
++
++impl Presenter {
++    /// Bind and listen on `path` (SOCK_SEQPACKET). Call before the sandbox.
++    pub fn listen(path: &Path) -> io::Result<Self> {
++        let _ = std::fs::remove_file(path);
++        let fd = unsafe {
++            libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0)
++        };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
++        let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
++        sa.sun_family = libc::AF_UNIX as _;
++        let b = path.as_os_str().as_encoded_bytes();
++        if b.len() >= sa.sun_path.len() {
++            return Err(io::Error::other("present socket path too long"));
++        }
++        for (i, &c) in b.iter().enumerate() {
++            sa.sun_path[i] = c as _;
++        }
++        let r = unsafe {
++            libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_un>() as u32)
++        };
++        if r < 0 || unsafe { libc::listen(fd, 1) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let link = ViewerLink {
++            listener,
++            viewer: None,
++            imported: HashSet::new(),
++            held: HashSet::new(),
++            doomed: HashSet::new(),
++            stats: PresentStats::default(),
++        };
++        Ok(Self { link: Arc::new(Mutex::new(link)), buffers: HashMap::new(), next_id: 0 })
++    }
++
++    /// The socket side, for the thread that relays viewer messages.
++    pub fn link(&self) -> Arc<Mutex<ViewerLink>> {
++        self.link.clone()
++    }
++
++    pub fn stats(&self) -> PresentStats {
++        self.link.lock().unwrap().stats
++    }
++
+     fn import_msg(id: u32, d: &Desc) -> Vec<u8> {
+         let mut v = msg(DLP_IMPORT);
+         put32(&mut v, id);
+@@ -220,10 +359,10 @@ impl Presenter {
+     }
+ 
+     /// Serve one Present. `drm_fd` is the owner's host render-node file.
+-    /// Returns the buffer id and whether this call exported it.
+-    pub fn present(&mut self, drm_fd: RawFd, owner: u32, req: &PresentReq) -> io::Result<(u32, bool)> {
++    /// Returns the buffer id, whether this call exported it, and whether a
++    /// viewer is connected (so the guest will get events for it).
++    pub fn present(&mut self, drm_fd: RawFd, owner: u32, req: &PresentReq) -> io::Result<(u32, bool, bool)> {
+         let t_recv = now_ns();
+-        self.stats.presents += 1;
+         let n_planes = req.n_planes as usize;
+         if n_planes == 0 || n_planes > PRESENT_MAX_PLANES {
+             return Err(io::Error::from_raw_os_error(libc::EINVAL));
+@@ -236,7 +375,6 @@ impl Presenter {
+             modifier: req.modifier,
+             planes: req.planes,
+         };
+-        self.service();
+ 
+         let key = (owner, req.host_handle);
+         // A handle number can come back for a new object, and a guest may
+@@ -263,33 +401,28 @@ impl Presenter {
+                 req.host_handle, req.width, req.height, req.fourcc, req.modifier,
+                 req.planes[0].offset, req.planes[0].stride
+             );
+-            self.buffers.insert(key, Exported { id, fd, desc, sent: false });
+-            self.stats.exports += 1;
++            self.buffers.insert(key, Exported { id, fd, desc });
+             exported = true;
+         }
++        let b = &self.buffers[&key];
++        let id = b.id;
+ 
+-        if self.viewer.is_none() {
+-            self.stats.no_viewer += 1;
+-            let b = &self.buffers[&key];
+-            return Ok((b.id, exported));
++        let mut link = self.link.lock().unwrap();
++        link.stats.presents += 1;
++        if exported {
++            link.stats.exports += 1;
+         }
+-        let (id, need_import) = {
+-            let b = &self.buffers[&key];
+-            (b.id, !b.sent)
+-        };
+-        if need_import {
+-            let (data, fd) = {
+-                let b = &self.buffers[&key];
+-                (Self::import_msg(b.id, &b.desc), b.fd.as_raw_fd())
+-            };
++        if !link.connected() {
++            link.stats.no_viewer += 1;
++            return Ok((id, exported, false));
++        }
++        if !link.imported.contains(&id) {
+             // One dma-buf serves every plane of these single-object buffers.
+-            let fds = vec![fd; n_planes];
+-            if !self.send(&data, &fds) {
+-                return Ok((id, exported));
+-            }
+-            if let Some(b) = self.buffers.get_mut(&key) {
+-                b.sent = true;
++            let fds = vec![b.fd.as_raw_fd(); n_planes];
++            if !link.send(&Self::import_msg(id, &b.desc), &fds) {
++                return Ok((id, exported, false));
+             }
++            link.imported.insert(id);
+         }
+         // Host times: the guest's clock is not this one, so the viewer's
+         // latencies are measured from when the backend received the frame.
+@@ -299,22 +432,22 @@ impl Presenter {
+         put64(&mut v, req.seq);
+         put64(&mut v, t_recv);
+         put64(&mut v, t_recv);
+-        if self.send(&finish(v), &[]) {
+-            self.stats.sent += 1;
++        if link.send(&finish(v), &[]) {
++            link.stats.sent += 1;
++            link.held.insert(id);
++            Ok((id, exported, true))
++        } else {
++            // Not shown, so no release will come: the guest owns it again.
++            Ok((id, exported, false))
+         }
+-        Ok((id, exported))
+     }
+ 
+-    /// The guest closed a host GEM handle: drop its export and tell the viewer.
++    /// The guest closed a host GEM handle: drop its export and tell the
++    /// viewer, once the viewer has let go of it.
+     pub fn forget(&mut self, owner: u32, host_handle: u32) {
+         if let Some(b) = self.buffers.remove(&(owner, host_handle)) {
+             log::debug!("present: buffer {} (owner {owner}, host handle {host_handle}) closed", b.id);
+-            if b.sent {
+-                let mut v = msg(DLP_DESTROY);
+-                put32(&mut v, b.id);
+-                put32(&mut v, 0);
+-                self.send(&finish(v), &[]);
+-            }
++            self.link.lock().unwrap().forget(b.id);
+         }
+     }
+ 
+diff --git a/driver/virtio_gpu_nv.c b/driver/virtio_gpu_nv.c
+index 5a7bb2f..47769f0 100644
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -83,6 +83,8 @@ extern struct kset *module_kset;
+ #define NVGPU_MSG_EVENT_READY 8
+ /* desklab: guest -> host, show a GEM object's host buffer (Exp 2). */
+ #define NVGPU_MSG_PRESENT 9
++/* desklab: host -> guest on the event queue, what the viewer said (Exp 2 Step 2). */
++#define NVGPU_MSG_PRESENT_EVENT 10
+ 
+ /* "NVAL": opens the allocation-size section of a GET_SYS_FILES response. */
+ #define NVGPU_ALLOC_SIZE_MAGIC 0x4e56414cu
+@@ -182,9 +184,46 @@ struct nvgpu_present_req {
+ struct nvgpu_present_resp {
+   struct nvgpu_msg_hdr hdr;
+   __le32 buffer_id; /* the backend's id for this host object */
+-  __le32 flags;     /* bit 0: exported for the first time */
++  __le32 flags;     /* bit 0: exported for the first time; bit 1: a viewer
++                       is connected, so events will follow */
+ } __packed;
+ 
++/*
++ * Event-queue message (protocol PresentEventMsg). Kinds: 1 FRAME_DONE (the
++ * viewer wants a frame), 2 RELEASE (buffer_id is free to render into),
++ * 3 PRESENTED (frame seq was shown at t_host_ns, or discarded).
++ */
++struct nvgpu_present_event {
++  struct nvgpu_msg_hdr hdr;
++  __le32 kind;
++  __le32 buffer_id;
++  __le64 seq;
++  __le64 t_host_ns; /* host CLOCK_MONOTONIC */
++  __le32 refresh_ns;
++  __le32 flags;
++} __packed;
++
++/*
++ * What read() on the render node returns for it: a driver-private DRM event.
++ * tools/present/nvgpu_present.h mirrors it. The file that presented last gets
++ * the events; Exp 4's KMS page-flip events will replace this for compositors.
++ */
++#define DRM_NVGPU_EVENT_PRESENT 0x80000070
++struct drm_nvgpu_event_present {
++  struct drm_event base;
++  __u32 kind;
++  __u32 buffer_id;
++  __u64 seq;
++  __u64 t_host_ns;
++  __u32 refresh_ns;
++  __u32 flags;
++};
++
++struct nvgpu_pending_present {
++  struct drm_pending_event base;
++  struct drm_nvgpu_event_present ev;
++};
++
+ /* The render-node ioctl userspace calls; tools/present/nvgpu_present.h mirrors it. */
+ struct drm_nvgpu_present {
+   __u32 handle; /* guest GEM handle, e.g. from PRIME_FD_TO_HANDLE */
+@@ -675,6 +714,9 @@ struct nvgpu_device {
+   /* Every open descriptor, so an event naming a handle can find its file. */
+   struct list_head fds;
+   spinlock_t fds_lock;
++  /* desklab: the render-node file that presented last gets present events. */
++  spinlock_t present_lock;
++  struct drm_file *present_file;
+   struct nvgpu_event_buf *event_bufs; /* defined with the event queue below */
+ 
+   /* ── DRI device nodes ── */
+@@ -1518,7 +1560,10 @@ static void nvgpu_ctrl_vq_cb(struct virtqueue *vq) {
+ #define NVGPU_EVENT_BUFS 256
+ 
+ struct nvgpu_event_buf {
+-  struct nvgpu_msg_hdr hdr;
++  union {
++    struct nvgpu_msg_hdr hdr;
++    struct nvgpu_present_event present; /* desklab: the largest message */
++  };
+ };
+ 
+ static void nvgpu_event_post(struct nvgpu_device *dev,
+@@ -1559,6 +1604,46 @@ static void nvgpu_event_deliver(struct nvgpu_device *dev, u32 handle) {
+   spin_unlock_irqrestore(&dev->fds_lock, flags);
+ }
+ 
++/*
++ * desklab: hand a present event to the file that presented last, as a DRM
++ * event its read() returns. Runs in the queue callback, so atomic. An event
++ * nobody can take (no presenter, or its event space full) is dropped: the
++ * presenter falls back to its own timing, it does not hang on us.
++ */
++static void nvgpu_present_event_deliver(struct nvgpu_device *dev,
++                                        const struct nvgpu_present_event *m) {
++  struct nvgpu_pending_present *e;
++  struct drm_file *file;
++  unsigned long flags;
++  int ret;
++
++  spin_lock_irqsave(&dev->present_lock, flags);
++  file = dev->present_file;
++  if (!file)
++    goto out;
++  e = kzalloc(sizeof(*e), GFP_ATOMIC);
++  if (!e)
++    goto out;
++  e->ev.base.type = DRM_NVGPU_EVENT_PRESENT;
++  e->ev.base.length = sizeof(e->ev);
++  e->ev.kind = le32_to_cpu(m->kind);
++  e->ev.buffer_id = le32_to_cpu(m->buffer_id);
++  e->ev.seq = le64_to_cpu(m->seq);
++  e->ev.t_host_ns = le64_to_cpu(m->t_host_ns);
++  e->ev.refresh_ns = le32_to_cpu(m->refresh_ns);
++  e->ev.flags = le32_to_cpu(m->flags);
++  ret = drm_event_reserve_init(file->minor->dev, file, &e->base, &e->ev.base);
++  if (ret) {
++    kfree(e);
++    dev_warn_ratelimited(&dev->vdev->dev,
++                         "virtio-gpu-nv: present event dropped: %d\n", ret);
++    goto out;
++  }
++  drm_send_event(file->minor->dev, &e->base);
++out:
++  spin_unlock_irqrestore(&dev->present_lock, flags);
++}
++
+ static void nvgpu_event_vq_cb(struct virtqueue *vq) {
+   struct nvgpu_device *dev = vq->vdev->priv;
+   struct nvgpu_event_buf *buf;
+@@ -1568,6 +1653,9 @@ static void nvgpu_event_vq_cb(struct virtqueue *vq) {
+     if (len >= sizeof(buf->hdr) &&
+         le32_to_cpu(buf->hdr.msg_type) == NVGPU_MSG_EVENT_READY)
+       nvgpu_event_deliver(dev, le32_to_cpu(buf->hdr.handle));
++    else if (len >= sizeof(buf->present) &&
++             le32_to_cpu(buf->hdr.msg_type) == NVGPU_MSG_PRESENT_EVENT)
++      nvgpu_present_event_deliver(dev, &buf->present);
+     else if (len)
+       dev_warn_ratelimited(&dev->vdev->dev,
+                            "virtio-gpu-nv: event queue carried msg_type %u\n",
+@@ -4669,6 +4757,13 @@ static long nvgpu_present_ioctl(struct nvgpu_fd *nfd, struct drm_file *file,
+     goto out;
+   p.buffer_id = le32_to_cpu(resp->buffer_id);
+   p.out_flags = le32_to_cpu(resp->flags);
++  {
++    unsigned long flags;
++
++    spin_lock_irqsave(&nfd->dev->present_lock, flags);
++    nfd->dev->present_file = file;
++    spin_unlock_irqrestore(&nfd->dev->present_lock, flags);
++  }
+   ret = copy_to_user((void __user *)arg, &p, sizeof(p)) ? -EFAULT : 0;
+ out:
+   kfree(req);
+@@ -4723,13 +4818,34 @@ static long nvgpu_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
+   return nvgpu_ioctl_fd(nfd, cmd, arg);
+ }
+ 
++/*
++ * desklab: forget the presenter before the DRM core frees its file.
++ * drm_file_free() releases pending events before it calls postclose, so
++ * clearing present_file in postclose would leave a window where an event is
++ * queued on a file whose event list is already gone.
++ */
++static int nvgpu_drm_release(struct inode *inode, struct file *filp) {
++  struct drm_file *file = filp->private_data;
++  struct nvgpu_fd *nfd = file ? file->driver_priv : NULL;
++
++  if (nfd) {
++    unsigned long flags;
++
++    spin_lock_irqsave(&nfd->dev->present_lock, flags);
++    if (nfd->dev->present_file == file)
++      nfd->dev->present_file = NULL;
++    spin_unlock_irqrestore(&nfd->dev->present_lock, flags);
++  }
++  return drm_release(inode, filp);
++}
++
+ static const struct file_operations nvgpu_drm_fops = {
+     .owner = THIS_MODULE,
+ #if defined(FOP_UNSIGNED_OFFSET)
+     .fop_flags = FOP_UNSIGNED_OFFSET,
+ #endif
+     .open = drm_open,
+-    .release = drm_release,
++    .release = nvgpu_drm_release,
+     .unlocked_ioctl = nvgpu_drm_unlocked_ioctl,
+     .compat_ioctl = nvgpu_drm_unlocked_ioctl,
+     .mmap = drm_gem_mmap,
+@@ -5645,6 +5761,7 @@ static int nvgpu_probe(struct virtio_device *vdev) {
+   spin_lock_init(&dev->vq_lock);
+   INIT_LIST_HEAD(&dev->fds);
+   spin_lock_init(&dev->fds_lock);
++  spin_lock_init(&dev->present_lock);
+ 
+   /* Find virtqueues */
+   ret = virtio_find_vqs(vdev, 2, vqs, vqs_info, NULL);
+diff --git a/protocol/src/messages.rs b/protocol/src/messages.rs
+index 94fde16..99cea31 100644
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -72,6 +72,11 @@ pub enum MsgType {
+     /// payload a `PresentReq`; the reply carries a `PresentResp`. No pixels
+     /// cross: the backend exports the host object as a dma-buf for a viewer.
+     Present = 9,
++    /// Host → guest, on the event queue (desklab, Exp 2 Step 2): the viewer
++    /// wants a frame, released a buffer, or showed one. A `PresentEventMsg`
++    /// (header included). The guest driver turns it into a DRM event for the
++    /// file that presented last.
++    PresentEvent = 10,
+ }
+ 
+ impl MsgType {
+@@ -87,6 +92,7 @@ impl MsgType {
+             7 => Self::GetSysFiles,
+             8 => Self::EventReady,
+             9 => Self::Present,
++            10 => Self::PresentEvent,
+             _ => return None,
+         })
+     }
+@@ -342,6 +348,38 @@ pub struct PresentResp {
+     /// The backend's id for this host object, stable while it lives.
+     pub buffer_id: u32,
+     /// Bit 0: exported for the first time by this request.
++    /// Bit 1: a viewer is connected, so `PresentEvent`s will follow.
++    pub flags: u32,
++}
++
++pub const PRESENT_RESP_EXPORTED: u32 = 1 << 0;
++pub const PRESENT_RESP_VIEWER: u32 = 1 << 1;
++
++/// `PresentEventMsg::kind`.
++pub const PRESENT_EVENT_FRAME_DONE: u32 = 1;
++pub const PRESENT_EVENT_RELEASE: u32 = 2;
++pub const PRESENT_EVENT_PRESENTED: u32 = 3;
++/// `PresentEventMsg::flags` on a RELEASE: the viewer went away, so every
++/// buffer it held is released at once.
++pub const PRESENT_EVENT_VIEWER_GONE: u32 = 1 << 12;
++
++/// The whole event-queue message for `MsgType::PresentEvent`. Mirrors
++/// `struct nvgpu_present_event` in the guest driver.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct PresentEventMsg {
++    pub hdr: MsgHeader,
++    pub kind: u32,
++    /// RELEASE: the buffer the guest may render into again.
++    pub buffer_id: u32,
++    /// PRESENTED: the frame's `PresentReq::seq`.
++    pub seq: u64,
++    /// Host CLOCK_MONOTONIC: callback time (FRAME_DONE), presentation time
++    /// (PRESENTED, 0 if discarded), or when the backend got the release.
++    pub t_host_ns: u64,
++    /// PRESENTED: the output's refresh interval, 0 if unknown.
++    pub refresh_ns: u32,
++    /// PRESENTED: the dlp presented flags. RELEASE: `PRESENT_EVENT_VIEWER_GONE`.
+     pub flags: u32,
+ }
+ 
+@@ -381,6 +419,7 @@ const _: () = {
+     assert!(size_of::<FileEntry>() == 8);
+     assert!(size_of::<PresentReq>() == 88);
+     assert!(size_of::<PresentResp>() == 8);
++    assert!(size_of::<PresentEventMsg>() == 48);
+ };
+ 
+ #[cfg(test)]
+@@ -439,10 +478,11 @@ mod tests {
+             MsgType::GetSysFiles,
+             MsgType::EventReady,
+             MsgType::Present,
++            MsgType::PresentEvent,
+         ] {
+             assert_eq!(MsgType::from_u32(t as u32), Some(t));
+         }
+         assert_eq!(MsgType::from_u32(0), None);
+-        assert_eq!(MsgType::from_u32(10), None);
++        assert_eq!(MsgType::from_u32(11), None);
+     }
+ }

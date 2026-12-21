@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# ssh into the desklab guest (forwarded on 127.0.0.1:2222)
+root=$(cd "$(dirname "$0")/.." && pwd)
+exec ssh -p 2222 -i "$root/build/ssh/desklab_ed25519" -o UserKnownHostsFile="$root/build/ssh/known_hosts" \
+  -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes -F /dev/null user@127.0.0.1 "$@"

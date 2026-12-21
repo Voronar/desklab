@@ -1,0 +1,90 @@
+diff --git a/device/src/nvidia/ioctl.rs b/device/src/nvidia/ioctl.rs
+index 3805010..6bc9b48 100644
+--- a/device/src/nvidia/ioctl.rs
++++ b/device/src/nvidia/ioctl.rs
+@@ -451,7 +451,8 @@ impl NvidiaBackend {
+             // back. See the driver's side of this, which explains why it only
+             // shows up on some driver versions.
+             let nvkms_fd_offset = if param_in.len() >= 4
+-                && u32::from_le_bytes(param_in[0..4].try_into().unwrap()) == NVKMS_REGISTER_SURFACE
++                && u32::from_le_bytes(param_in[0..4].try_into().unwrap())
++                    == nvkms_register_surface_cmd(self.driver)
+             {
+                 Some(NVKMS_SURFACE_FD_OFFSET)
+             } else {
+diff --git a/device/src/nvidia/mod.rs b/device/src/nvidia/mod.rs
+index 4d7f29a..2d5d405 100644
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -345,8 +345,17 @@ struct LiveMap {
+ }
+ 
+ /// `NvKmsIoctlCommand::NVKMS_IOCTL_REGISTER_SURFACE`, the one that names the
+-/// memory it registers by a file descriptor.
+-const NVKMS_REGISTER_SURFACE: u32 = 16;
++/// memory it registers by a file descriptor. The enum is positional and
++/// `NVKMS_IOCTL_CHECK_LUT_NOTIFIER` precedes it in 580.x and 595.x only
++/// (absent in 535.129.03, removed by 615.71.09): 17 there, 16 elsewhere.
++/// Matches the guest driver's `nvgpu_nvkms_register_surface_cmd`.
++fn nvkms_register_surface_cmd(v: Option<abi::version::DriverVersion>) -> u32 {
++    use abi::version::DriverVersion as V;
++    match v {
++        Some(v) if v >= V::new(580, 0, 0) && v < V::new(615, 0, 0) => 17,
++        _ => 16,
++    }
++}
+ /// Byte offset of `planes[0].u` inside `NvKmsRegisterSurfaceRequest`.
+ const NVKMS_SURFACE_FD_OFFSET: usize = 16;
+ 
+@@ -886,3 +895,26 @@ mod window;
+ 
+ #[cfg(test)]
+ mod tests;
++
++#[cfg(test)]
++mod nvkms_cmd_tests {
++    use super::nvkms_register_surface_cmd;
++    use abi::version::DriverVersion as V;
++
++    /// Index of NVKMS_IOCTL_REGISTER_SURFACE in each release's
++    /// `enum NvKmsIoctlCommand` (src/nvidia-modeset/interface/nvkms-api.h).
++    #[test]
++    fn register_surface_follows_the_release_enum() {
++        for (v, cmd) in [
++            (V::new(535, 129, 3), 16),
++            (V::new(580, 178, 4), 17),
++            (V::new(595, 71, 5), 17),
++            (V::new(595, 104, 2), 17),
++            (V::new(595, 112, 7), 17),
++            (V::new(615, 71, 9), 16),
++            (V::new(620, 73, 4), 16),
++        ] {
++            assert_eq!(nvkms_register_surface_cmd(Some(v)), cmd, "{v}");
++        }
++    }
++}
+diff --git a/driver/virtio_gpu_nv.c b/driver/virtio_gpu_nv.c
+index 633fd4d..ee738cf 100644
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -3257,8 +3257,8 @@ static const struct file_operations nvgpu_uvm_fops = {
+  * The VMM side already handles pointer patching at offset 8 (see handler.rs).
+  */
+ 
+-/* NvKmsIoctlCommand: the one that names memory by a descriptor. */
+-#define NVGPU_NVKMS_REGISTER_SURFACE 16
++/* NvKmsIoctlCommand of REGISTER_SURFACE varies by release: see
++ * nvgpu_nvkms_register_surface_cmd(). */
+ /* Byte offset of planes[0].u inside NvKmsRegisterSurfaceRequest. */
+ #define NVGPU_NVKMS_SURFACE_FD_OFFSET 16
+ 
+@@ -3348,7 +3348,8 @@ static long nvgpu_ioctl_modeset(struct nvgpu_fd *nfd, unsigned int cmd,
+      * The handle goes in where the descriptor was; the backend puts its own
+      * descriptor back before the call.
+      */
+-    if (le32_to_cpu(outer.cmd) == NVGPU_NVKMS_REGISTER_SURFACE &&
++    if (le32_to_cpu(outer.cmd) ==
++            nvgpu_nvkms_register_surface_cmd(nfd->dev->rmctrl) &&
+         nested_size >= NVGPU_NVKMS_SURFACE_FD_OFFSET + sizeof(u64)) {
+       u8 *nested = req_buf + sizeof(*req) + sizeof(outer);
+       u32 use_fd;

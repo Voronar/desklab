@@ -1,0 +1,846 @@
+desklab Exp 4: virtual KMS output on the guest nvidia-drm device
+
+One connector, CRTC and primary plane; a page-flip presents the framebuffer
+through the Exp 2 path and its flip event waits for the host viewer's
+FRAME_DONE and the previous buffer's RELEASE. Applies after 0001-0005.
+
+--- a/driver/virtio_gpu_nv.c	2026-12-20 22:27:32.164290111 +0100
++++ b/driver/virtio_gpu_nv.c	2026-12-20 22:27:32.166827132 +0100
+@@ -39,12 +39,32 @@
+ #include <linux/virtio_config.h>
+ #include <linux/virtio_ids.h>
+ 
++#include <linux/hrtimer.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_edid.h>
++#include <drm/drm_encoder.h>
+ #include <drm/drm_file.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem.h>
++#include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_ioctl.h>
++#include <drm/drm_managed.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_modeset_helper_vtables.h>
++#include <drm/drm_plane.h>
+ #include <drm/drm_prime.h>
++#include <drm/drm_print.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "gen/nvgpu_rmalloc_classes.h"
+ #include "gen/nvgpu_v1v2_rewrites.h"
+@@ -574,6 +594,11 @@
+ /* name_len, major, minor, slot_index, then the dev_info words. */
+ #define NVGPU_DRI_RECORD_BYTES (16 + 4 * NVGPU_DEV_INFO_WORDS)
+ 
++struct nvgpu_kms;
++struct nvgpu_present_event;
++static void nvgpu_kms_event(struct nvgpu_kms *kms,
++                            const struct nvgpu_present_event *m);
++
+ struct nvgpu_dri_dev {
+   char name[32];
+   u32 major;
+@@ -589,6 +614,8 @@
+   struct cdev cdev;
+   /* The registered DRM device, which owns the node and its sysfs tree. */
+   struct drm_device *drm;
++  /* desklab (Exp 4): the virtual display output on this device, or NULL. */
++  struct nvgpu_kms *kms;
+   bool registered;
+   u32 index;
+   struct nvgpu_device *dev;
+@@ -714,9 +741,11 @@
+   /* Every open descriptor, so an event naming a handle can find its file. */
+   struct list_head fds;
+   spinlock_t fds_lock;
+-  /* desklab: the render-node file that presented last gets present events. */
++  /* desklab: who gets present events: the render-node file that presented
++   * last, or the KMS CRTC whose page-flip presented last (Exp 4). */
+   spinlock_t present_lock;
+   struct drm_file *present_file;
++  struct nvgpu_kms *present_kms;
+   struct nvgpu_event_buf *event_bufs; /* defined with the event queue below */
+ 
+   /* ── DRI device nodes ── */
+@@ -1618,6 +1647,10 @@
+   int ret;
+ 
+   spin_lock_irqsave(&dev->present_lock, flags);
++  if (dev->present_kms) {
++    nvgpu_kms_event(dev->present_kms, m);
++    goto out;
++  }
+   file = dev->present_file;
+   if (!file)
+     goto out;
+@@ -4709,22 +4742,16 @@
+  * handle, like every other op on a proxy: a compositor presenting a client's
+  * buffer still names the file that created it on the host.
+  */
+-static long nvgpu_present_ioctl(struct nvgpu_fd *nfd, struct drm_file *file,
+-                                unsigned long arg) {
+-  struct drm_nvgpu_present p;
++/*
++ * Send one present to the backend: the host object behind (owner_handle,
++ * host_handle), read as `p` describes it. Fills p->buffer_id and
++ * p->out_flags. Shared by the NVGPU_PRESENT ioctl and the KMS page-flip.
++ */
++static int nvgpu_present_send(struct nvgpu_device *dev, u32 owner_handle,
++                              u32 host_handle, struct drm_nvgpu_present *p) {
+   struct nvgpu_present_req *req;
+   struct nvgpu_present_resp *resp;
+-  u32 host_handle, owner_handle;
+-  long ret;
+-  int i;
+-
+-  if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
+-    return -EFAULT;
+-  if (p.n_planes == 0 || p.n_planes > NVGPU_PRESENT_MAX_PLANES)
+-    return -EINVAL;
+-  ret = nvgpu_gem_to_host(file, p.handle, &host_handle, &owner_handle);
+-  if (ret)
+-    return ret;
++  int ret, i;
+ 
+   req = kzalloc(sizeof(*req), GFP_KERNEL);
+   resp = kzalloc(sizeof(*resp), GFP_KERNEL);
+@@ -4735,42 +4762,630 @@
+   req->hdr.msg_type = cpu_to_le32(NVGPU_MSG_PRESENT);
+   req->hdr.handle = cpu_to_le32(owner_handle);
+   req->host_handle = cpu_to_le32(host_handle);
+-  req->fourcc = cpu_to_le32(p.fourcc);
+-  req->width = cpu_to_le32(p.width);
+-  req->height = cpu_to_le32(p.height);
+-  req->n_planes = cpu_to_le32(p.n_planes);
+-  req->flags = cpu_to_le32(p.flags);
+-  req->modifier = cpu_to_le64(p.modifier);
++  req->fourcc = cpu_to_le32(p->fourcc);
++  req->width = cpu_to_le32(p->width);
++  req->height = cpu_to_le32(p->height);
++  req->n_planes = cpu_to_le32(p->n_planes);
++  req->flags = cpu_to_le32(p->flags);
++  req->modifier = cpu_to_le64(p->modifier);
+   for (i = 0; i < NVGPU_PRESENT_MAX_PLANES; i++) {
+-    req->planes[i].offset = cpu_to_le32(p.planes[i].offset);
+-    req->planes[i].stride = cpu_to_le32(p.planes[i].stride);
++    req->planes[i].offset = cpu_to_le32(p->planes[i].offset);
++    req->planes[i].stride = cpu_to_le32(p->planes[i].stride);
+   }
+-  req->seq = cpu_to_le64(p.seq);
+-  req->t_submit_ns = cpu_to_le64(p.t_submit_ns);
+-  req->t_ready_ns = cpu_to_le64(p.t_ready_ns);
++  req->seq = cpu_to_le64(p->seq);
++  req->t_submit_ns = cpu_to_le64(p->t_submit_ns);
++  req->t_ready_ns = cpu_to_le64(p->t_ready_ns);
+ 
+-  ret = nvgpu_send_recv(nfd->dev, req, sizeof(*req), resp, sizeof(*resp));
++  ret = nvgpu_send_recv(dev, req, sizeof(*req), resp, sizeof(*resp));
+   if (ret < 0)
+     goto out;
+   ret = (s32)le32_to_cpu((__le32)resp->hdr.status);
+   if (ret < 0)
+     goto out;
+-  p.buffer_id = le32_to_cpu(resp->buffer_id);
+-  p.out_flags = le32_to_cpu(resp->flags);
+-  {
+-    unsigned long flags;
+-
+-    spin_lock_irqsave(&nfd->dev->present_lock, flags);
+-    nfd->dev->present_file = file;
+-    spin_unlock_irqrestore(&nfd->dev->present_lock, flags);
+-  }
+-  ret = copy_to_user((void __user *)arg, &p, sizeof(p)) ? -EFAULT : 0;
++  ret = 0;
++  p->buffer_id = le32_to_cpu(resp->buffer_id);
++  p->out_flags = le32_to_cpu(resp->flags);
+ out:
+   kfree(req);
+   kfree(resp);
+   return ret;
+ }
+ 
++/* Present events go to one consumer: a render-node file or the KMS CRTC. */
++static void nvgpu_present_route(struct nvgpu_device *dev, struct drm_file *file,
++                                struct nvgpu_kms *kms) {
++  unsigned long flags;
++
++  spin_lock_irqsave(&dev->present_lock, flags);
++  dev->present_file = file;
++  dev->present_kms = kms;
++  spin_unlock_irqrestore(&dev->present_lock, flags);
++}
++
++static long nvgpu_present_ioctl(struct nvgpu_fd *nfd, struct drm_file *file,
++                                unsigned long arg) {
++  struct drm_nvgpu_present p;
++  u32 host_handle, owner_handle;
++  long ret;
++
++  if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
++    return -EFAULT;
++  if (p.n_planes == 0 || p.n_planes > NVGPU_PRESENT_MAX_PLANES)
++    return -EINVAL;
++  ret = nvgpu_gem_to_host(file, p.handle, &host_handle, &owner_handle);
++  if (ret)
++    return ret;
++  ret = nvgpu_present_send(nfd->dev, owner_handle, host_handle, &p);
++  if (ret)
++    return ret;
++  nvgpu_present_route(nfd->dev, file, NULL);
++  return copy_to_user((void __user *)arg, &p, sizeof(p)) ? -EFAULT : 0;
++}
++
++/* ───────── desklab: virtual KMS output (Exp 4) ─────────────────────────────
++ *
++ * One connector, one encoder, one CRTC, one primary plane, on the same DRM
++ * device as the render node: NVIDIA's GBM backend wants an `nvidia-drm` card
++ * node, and the scanout buffers it allocates are GEM proxies on it (Exp 4
++ * Step 0). A page-flip is a present: the new primary framebuffer's host object
++ * goes to the host viewer through the Exp 2 path, by descriptor, with no copy.
++ *
++ * Pacing comes from the host display, not a guest timer. The flip-done event
++ * (the one drm_atomic_helper_commit always attaches, so the next commit waits
++ * for it) is held until the viewer has asked for a new frame (FRAME_DONE) and
++ * has let go of the previous framebuffer (RELEASE), so a compositor never
++ * renders into a buffer the host still reads. With no viewer connected, a
++ * timer at the mode's refresh completes flips. A watchdog completes a flip
++ * the host never answers, so a lost event costs one frame, not a hang.
++ *
++ * Not here (spike): vblank counters and timestamps (flip events carry the
++ * guest time they were sent), cursor plane, dumb buffers, gamma, hotplug, and
++ * in-fences beyond what drm_atomic_helper_commit already does (it waits for
++ * IN_FENCE_FD before the commit tail runs).
++ */
++static int nvgpu_kms_enable = 1;
++module_param_named(kms, nvgpu_kms_enable, int, 0444);
++MODULE_PARM_DESC(kms, "desklab: virtual display output on the card node (default 1)");
++static int nvgpu_kms_width = 1920, nvgpu_kms_height = 1080;
++module_param_named(kms_width, nvgpu_kms_width, int, 0444);
++module_param_named(kms_height, nvgpu_kms_height, int, 0444);
++static int nvgpu_kms_watchdog_ms = 100;
++module_param_named(kms_watchdog_ms, nvgpu_kms_watchdog_ms, int, 0644);
++
++#define NVGPU_KMS_HELD 4
++
++struct nvgpu_kms_held {
++  struct drm_framebuffer *fb; /* our reference, while the viewer may read it */
++  u32 id;                     /* the backend's buffer id */
++  bool released;              /* RELEASE came; put by put_work */
++};
++
++struct nvgpu_kms {
++  struct nvgpu_dri_dev *dri;
++  struct drm_device *drm;
++  struct drm_plane primary;
++  struct drm_crtc crtc;
++  struct drm_encoder encoder;
++  struct drm_connector connector;
++  u64 modifiers[8];
++
++  /* Taken from the event queue's callback: irqsave everywhere. */
++  spinlock_t lock;
++  struct drm_pending_vblank_event *event; /* flip-done, held for the host */
++  bool viewer;           /* the last present said a viewer is connected */
++  u64 frame_done_count;  /* FRAME_DONE events seen */
++  u64 frame_done_mark;   /* ... before the pending flip's present */
++  s64 wait_release_id;   /* previous frame's buffer id, -1 when none */
++  struct drm_framebuffer *last_fb; /* presented last; NULL after disable */
++  u32 last_id;
++  struct nvgpu_kms_held held[NVGPU_KMS_HELD];
++  u64 seq;
++  u64 tick_ns;          /* no viewer: the refresh grid's last tick */
++  struct hrtimer timer; /* no viewer: the refresh tick; else the watchdog */
++  struct work_struct put_work;
++
++  /* Counters, logged every 1000 flips and when the CRTC goes off. */
++  u64 n_flips, n_presents, n_same_fb, n_host_done, n_timer_done, n_watchdog;
++  u64 n_present_err, n_frame_done, n_release, n_presented, n_gone;
++  u64 n_cpu_mapped; /* flips of a buffer ever placed in the window (a copy path) */
++};
++
++static struct nvgpu_kms *nvgpu_kms_from_crtc(struct drm_crtc *crtc) {
++  return container_of(crtc, struct nvgpu_kms, crtc);
++}
++
++static void nvgpu_kms_log(struct nvgpu_kms *kms, const char *why) {
++  drm_info(kms->drm,
++           "desklab kms (%s): %llu flips, %llu presents, %llu same-fb; done by "
++           "host %llu, timer %llu, watchdog %llu; present errors %llu; events "
++           "frame_done %llu release %llu presented %llu viewer_gone %llu; "
++           "cpu-mapped scanout %llu\n",
++           why, kms->n_flips, kms->n_presents, kms->n_same_fb,
++           kms->n_host_done, kms->n_timer_done, kms->n_watchdog,
++           kms->n_present_err, kms->n_frame_done, kms->n_release,
++           kms->n_presented, kms->n_gone, kms->n_cpu_mapped);
++}
++
++/* Send a flip-done event now. Any context; kms->lock held or not needed. */
++static void nvgpu_kms_send(struct nvgpu_kms *kms,
++                           struct drm_pending_vblank_event *e) {
++  unsigned long flags;
++
++  if (!e)
++    return;
++  spin_lock_irqsave(&kms->drm->event_lock, flags);
++  drm_crtc_send_vblank_event(&kms->crtc, e);
++  spin_unlock_irqrestore(&kms->drm->event_lock, flags);
++}
++
++static bool nvgpu_kms_released_locked(struct nvgpu_kms *kms, u32 id) {
++  int i;
++
++  for (i = 0; i < NVGPU_KMS_HELD; i++)
++    if (kms->held[i].fb && kms->held[i].id == id && !kms->held[i].released)
++      return false;
++  return true;
++}
++
++/* Complete the pending flip if the host has let it go. kms->lock held. */
++static void nvgpu_kms_try_complete_locked(struct nvgpu_kms *kms) {
++  struct drm_pending_vblank_event *e = kms->event;
++
++  if (!e || !kms->viewer)
++    return;
++  if (kms->frame_done_count <= kms->frame_done_mark)
++    return;
++  if (kms->wait_release_id >= 0 &&
++      !nvgpu_kms_released_locked(kms, (u32)kms->wait_release_id))
++    return;
++  kms->event = NULL;
++  kms->n_host_done++;
++  hrtimer_try_to_cancel(&kms->timer);
++  nvgpu_kms_send(kms, e);
++}
++
++/* Drop our references on framebuffers the host has released. */
++static void nvgpu_kms_put_work(struct work_struct *w) {
++  struct nvgpu_kms *kms = container_of(w, struct nvgpu_kms, put_work);
++  struct drm_framebuffer *put[NVGPU_KMS_HELD];
++  unsigned long flags;
++  int i, n = 0;
++
++  spin_lock_irqsave(&kms->lock, flags);
++  for (i = 0; i < NVGPU_KMS_HELD; i++) {
++    if (kms->held[i].fb && kms->held[i].released) {
++      put[n++] = kms->held[i].fb;
++      kms->held[i].fb = NULL;
++      kms->held[i].released = false;
++    }
++  }
++  spin_unlock_irqrestore(&kms->lock, flags);
++  for (i = 0; i < n; i++)
++    drm_framebuffer_put(put[i]);
++}
++
++/* A present event from the host, routed here: the event queue's callback. */
++static void nvgpu_kms_event(struct nvgpu_kms *kms,
++                            const struct nvgpu_present_event *m) {
++  u32 kind = le32_to_cpu(m->kind), id = le32_to_cpu(m->buffer_id);
++  u32 evflags = le32_to_cpu(m->flags);
++  bool put = false;
++  unsigned long flags;
++  int i;
++
++  spin_lock_irqsave(&kms->lock, flags);
++  if (evflags & 0x1000 /* VIEWER_GONE */) {
++    kms->n_gone++;
++    kms->viewer = false;
++  }
++  switch (kind) {
++  case 1: /* FRAME_DONE */
++    kms->n_frame_done++;
++    kms->frame_done_count++;
++    break;
++  case 2: /* RELEASE */
++    kms->n_release++;
++    for (i = 0; i < NVGPU_KMS_HELD; i++)
++      if (kms->held[i].fb && kms->held[i].id == id && !kms->held[i].released) {
++        kms->held[i].released = true;
++        put = true;
++      }
++    break;
++  case 3: /* PRESENTED */
++    kms->n_presented++;
++    break;
++  }
++  if (!kms->viewer && kms->event) {
++    /* The viewer went away mid-flip: nothing more will come. */
++    struct drm_pending_vblank_event *e = kms->event;
++
++    kms->event = NULL;
++    kms->n_host_done++;
++    hrtimer_try_to_cancel(&kms->timer);
++    nvgpu_kms_send(kms, e);
++  }
++  nvgpu_kms_try_complete_locked(kms);
++  spin_unlock_irqrestore(&kms->lock, flags);
++  if (put)
++    schedule_work(&kms->put_work);
++}
++
++static enum hrtimer_restart nvgpu_kms_timer(struct hrtimer *t) {
++  struct nvgpu_kms *kms = container_of(t, struct nvgpu_kms, timer);
++  struct drm_pending_vblank_event *e;
++  unsigned long flags;
++
++  spin_lock_irqsave(&kms->lock, flags);
++  e = kms->event;
++  kms->event = NULL;
++  if (e) {
++    if (kms->viewer)
++      kms->n_watchdog++;
++    else
++      kms->n_timer_done++;
++  }
++  spin_unlock_irqrestore(&kms->lock, flags);
++  nvgpu_kms_send(kms, e);
++  return HRTIMER_NORESTART;
++}
++
++static u64 nvgpu_kms_refresh_ns(struct drm_crtc *crtc) {
++  int hz = drm_mode_vrefresh(&crtc->state->adjusted_mode);
++
++  return 1000000000ull / (hz > 0 ? hz : 60);
++}
++
++/* The page-flip: present the primary plane's framebuffer, hold the event. */
++static void nvgpu_kms_crtc_atomic_flush(struct drm_crtc *crtc,
++                                        struct drm_atomic_commit *state) {
++  struct nvgpu_kms *kms = nvgpu_kms_from_crtc(crtc);
++  struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
++  struct drm_plane_state *ps = kms->primary.state;
++  struct drm_pending_vblank_event *e = cs->event;
++  struct drm_framebuffer *fb = ps ? ps->fb : NULL;
++  struct nvgpu_gem_object *ng;
++  struct drm_nvgpu_present p = {};
++  bool put = false, have_prev;
++  unsigned long flags;
++  u32 prev_id;
++  int i, ret, slot = -1;
++
++  cs->event = NULL;
++  kms->n_flips++;
++  if (kms->n_flips % 1000 == 0)
++    nvgpu_kms_log(kms, "running");
++  if (!cs->active || !fb || !ps->visible) {
++    nvgpu_kms_send(kms, e);
++    return;
++  }
++  if (fb == kms->last_fb) {
++    /* Same buffer again (a compositor's timing probe): nothing to show. */
++    kms->n_same_fb++;
++    nvgpu_kms_send(kms, e);
++    return;
++  }
++
++  ng = to_nvgpu_gem(fb->obj[0]);
++  /* Zero copy: a scanout buffer is never placed in the window (CPU-mapped). */
++  if (READ_ONCE(ng->window_valid))
++    kms->n_cpu_mapped++;
++  p.fourcc = fb->format->format;
++  p.width = fb->width;
++  p.height = fb->height;
++  p.n_planes = fb->format->num_planes;
++  p.modifier = fb->modifier;
++  for (i = 0; i < (int)p.n_planes && i < NVGPU_PRESENT_MAX_PLANES; i++) {
++    p.planes[i].offset = fb->offsets[i];
++    p.planes[i].stride = fb->pitches[i];
++  }
++  p.seq = ++kms->seq;
++  p.t_submit_ns = p.t_ready_ns = ktime_get_ns();
++
++  /* Route events here before the present, and remember how many
++   * FRAME_DONEs came before it: the one we wait for can beat the reply. */
++  nvgpu_present_route(kms->dri->dev, NULL, kms);
++  spin_lock_irqsave(&kms->lock, flags);
++  kms->frame_done_mark = kms->frame_done_count;
++  spin_unlock_irqrestore(&kms->lock, flags);
++
++  ret = nvgpu_present_send(kms->dri->dev, ng->owner_handle, ng->host_handle,
++                           &p);
++  if (ret) {
++    kms->n_present_err++;
++    dev_warn_ratelimited(kms->drm->dev, "desklab kms: present failed: %d\n", ret);
++    nvgpu_kms_send(kms, e);
++    return;
++  }
++  kms->n_presents++;
++
++  spin_lock_irqsave(&kms->lock, flags);
++  have_prev = kms->last_fb != NULL;
++  prev_id = kms->last_id;
++  kms->last_fb = fb;
++  kms->last_id = p.buffer_id;
++  kms->viewer = !!(p.out_flags & 0x2 /* a viewer is connected */);
++
++  /* Hold the framebuffer while the viewer may read it (once per buffer). */
++  for (i = 0; i < NVGPU_KMS_HELD; i++)
++    if (kms->held[i].fb && kms->held[i].id == p.buffer_id &&
++        !kms->held[i].released)
++      slot = -2;
++  for (i = 0; slot == -1 && i < NVGPU_KMS_HELD; i++)
++    if (!kms->held[i].fb)
++      slot = i;
++  if (slot == -1) {
++    /* All four still held: the host lost a RELEASE. Take the oldest back. */
++    dev_warn_ratelimited(kms->drm->dev, "desklab kms: no free hold slot\n");
++    for (i = 0; i < NVGPU_KMS_HELD; i++)
++      kms->held[i].released = true;
++    put = true;
++  } else if (slot >= 0) {
++    drm_framebuffer_get(fb);
++    kms->held[slot].fb = fb;
++    kms->held[slot].id = p.buffer_id;
++    kms->held[slot].released = false;
++  }
++
++  if (kms->viewer) {
++    kms->event = e;
++    kms->wait_release_id = have_prev && prev_id != p.buffer_id ? prev_id : -1;
++    hrtimer_start(&kms->timer, ms_to_ktime(nvgpu_kms_watchdog_ms),
++                  HRTIMER_MODE_REL);
++    nvgpu_kms_try_complete_locked(kms);
++  } else {
++    /* Nobody reads the buffers: give back all but this one, and complete
++     * the flip one refresh from now. */
++    for (i = 0; i < NVGPU_KMS_HELD; i++)
++      if (kms->held[i].fb && kms->held[i].fb != fb) {
++        kms->held[i].released = true;
++        put = true;
++      }
++    if (e) {
++      /* On a fixed refresh grid, so render time does not stretch it. */
++      u64 now = ktime_get_ns(), per = nvgpu_kms_refresh_ns(crtc);
++
++      if (!kms->tick_ns || now - kms->tick_ns > 4 * per)
++        kms->tick_ns = now;
++      do
++        kms->tick_ns += per;
++      while (kms->tick_ns <= now);
++      kms->event = e;
++      hrtimer_start(&kms->timer, ns_to_ktime(kms->tick_ns), HRTIMER_MODE_ABS);
++    }
++  }
++  spin_unlock_irqrestore(&kms->lock, flags);
++  if (put)
++    schedule_work(&kms->put_work);
++}
++
++static void nvgpu_kms_crtc_atomic_enable(struct drm_crtc *crtc,
++                                         struct drm_atomic_commit *state) {
++  struct drm_display_mode *m = &crtc->state->adjusted_mode;
++
++  drm_info(crtc->dev, "desklab kms: on, %dx%d@%d\n", m->hdisplay,
++           m->vdisplay, drm_mode_vrefresh(m));
++}
++
++static void nvgpu_kms_crtc_atomic_disable(struct drm_crtc *crtc,
++                                          struct drm_atomic_commit *state) {
++  struct nvgpu_kms *kms = nvgpu_kms_from_crtc(crtc);
++  unsigned long flags;
++
++  spin_lock_irqsave(&kms->lock, flags);
++  kms->last_fb = NULL; /* the next enable presents again */
++  spin_unlock_irqrestore(&kms->lock, flags);
++  nvgpu_kms_log(kms, "off");
++}
++
++static const struct drm_crtc_helper_funcs nvgpu_kms_crtc_helper_funcs = {
++    .atomic_flush = nvgpu_kms_crtc_atomic_flush,
++    .atomic_enable = nvgpu_kms_crtc_atomic_enable,
++    .atomic_disable = nvgpu_kms_crtc_atomic_disable,
++};
++
++static const struct drm_crtc_funcs nvgpu_kms_crtc_funcs = {
++    .reset = drm_atomic_helper_crtc_reset,
++    .destroy = drm_crtc_cleanup,
++    .set_config = drm_atomic_helper_set_config,
++    .page_flip = drm_atomic_helper_page_flip,
++    .atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
++    .atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
++};
++
++static int nvgpu_kms_plane_atomic_check(struct drm_plane *plane,
++                                        struct drm_atomic_commit *state) {
++  struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++  struct drm_crtc_state *cs;
++
++  if (!ps->fb || !ps->crtc)
++    return 0;
++  /* Only our own proxies can be shown: the host must own the memory. */
++  if (ps->fb->obj[0]->funcs != &nvgpu_gem_funcs || ps->fb->format->num_planes != 1)
++    return -EINVAL;
++  cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
++  return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
++                                             DRM_PLANE_NO_SCALING, false, true);
++}
++
++/* commit_planes() calls this unconditionally; the present is in the CRTC's
++ * atomic_flush, where the flip event is. */
++static void nvgpu_kms_plane_atomic_update(struct drm_plane *plane,
++                                          struct drm_atomic_commit *state) {}
++
++static const struct drm_plane_helper_funcs nvgpu_kms_plane_helper_funcs = {
++    .atomic_check = nvgpu_kms_plane_atomic_check,
++    .atomic_update = nvgpu_kms_plane_atomic_update,
++};
++
++static const struct drm_plane_funcs nvgpu_kms_plane_funcs = {
++    .update_plane = drm_atomic_helper_update_plane,
++    .disable_plane = drm_atomic_helper_disable_plane,
++    .destroy = drm_plane_cleanup,
++    .reset = drm_atomic_helper_plane_reset,
++    .atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
++    .atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
++};
++
++static const struct drm_encoder_funcs nvgpu_kms_encoder_funcs = {
++    .destroy = drm_encoder_cleanup,
++};
++
++static int nvgpu_kms_get_modes(struct drm_connector *connector) {
++  int n = drm_add_modes_noedid(connector, 3840, 2160);
++
++  drm_set_preferred_mode(connector, nvgpu_kms_width, nvgpu_kms_height);
++  return n;
++}
++
++static const struct drm_connector_helper_funcs nvgpu_kms_connector_helper_funcs = {
++    .get_modes = nvgpu_kms_get_modes,
++};
++
++static const struct drm_connector_funcs nvgpu_kms_connector_funcs = {
++    .fill_modes = drm_helper_probe_single_connector_modes,
++    .destroy = drm_connector_cleanup,
++    .reset = drm_atomic_helper_connector_reset,
++    .atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++    .atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++/*
++ * The default tail without fake vblank: the CRTC owns its flip event, and the
++ * tail waits for it, so old framebuffers are cleaned up only once the host
++ * has let them go.
++ */
++static void nvgpu_kms_commit_tail(struct drm_atomic_commit *old) {
++  struct drm_device *drm = old->dev;
++
++  drm_atomic_helper_commit_modeset_disables(drm, old);
++  drm_atomic_helper_commit_planes(drm, old, 0);
++  drm_atomic_helper_commit_modeset_enables(drm, old);
++  drm_atomic_helper_commit_hw_done(old);
++  drm_atomic_helper_wait_for_flip_done(drm, old);
++  drm_atomic_helper_cleanup_planes(drm, old);
++}
++
++static const struct drm_mode_config_funcs nvgpu_kms_mode_funcs = {
++    .fb_create = drm_gem_fb_create,
++    .atomic_check = drm_atomic_helper_check,
++    .atomic_commit = drm_atomic_helper_commit,
++};
++
++static const struct drm_mode_config_helper_funcs nvgpu_kms_mode_helpers = {
++    .atomic_commit_tail = nvgpu_kms_commit_tail,
++};
++
++static const u32 nvgpu_kms_formats[] = {
++    DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
++    DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888,
++};
++
++/* Before drm_dev_register(). */
++static int nvgpu_kms_init(struct nvgpu_dri_dev *dri, struct drm_device *drm) {
++  struct nvgpu_kms *kms;
++  u32 kind = dri->dev_info[4], gen = dri->dev_info[5];
++  int i, ret;
++
++  /* Allocated before the mode config, so it is freed after its cleanup. */
++  kms = drmm_kzalloc(drm, sizeof(*kms), GFP_KERNEL);
++  if (!kms)
++    return -ENOMEM;
++  kms->dri = dri;
++  kms->drm = drm;
++  kms->wait_release_id = -1;
++  spin_lock_init(&kms->lock);
++  hrtimer_setup(&kms->timer, nvgpu_kms_timer, CLOCK_MONOTONIC,
++                HRTIMER_MODE_REL);
++  INIT_WORK(&kms->put_work, nvgpu_kms_put_work);
++
++  ret = drmm_mode_config_init(drm);
++  if (ret)
++    return ret;
++  drm->mode_config.funcs = &nvgpu_kms_mode_funcs;
++  drm->mode_config.helper_private = &nvgpu_kms_mode_helpers;
++  drm->mode_config.min_width = 64;
++  drm->mode_config.min_height = 64;
++  drm->mode_config.max_width = 8192;
++  drm->mode_config.max_height = 8192;
++  drm->mode_config.preferred_depth = 24;
++
++  /* nvidia-drm's list, block-linear at the six block heights the host GPU's
++   * page kind and generation give, without linear: NVIDIA cannot render to
++   * linear (GBM blits into it), and the host compositor cannot import a linear
++   * NVIDIA buffer (Exp 4 Step 2), so offering it only invites a frame nobody
++   * can show. */
++  if (!kind) {
++    kind = 0x06;
++    gen = 2;
++  }
++  for (i = 0; i <= 5; i++)
++    kms->modifiers[i] = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, 1, gen, kind, 5 - i);
++  kms->modifiers[6] = DRM_FORMAT_MOD_INVALID;
++
++  ret = drm_universal_plane_init(drm, &kms->primary, 0, &nvgpu_kms_plane_funcs,
++                                 nvgpu_kms_formats,
++                                 ARRAY_SIZE(nvgpu_kms_formats), kms->modifiers,
++                                 DRM_PLANE_TYPE_PRIMARY, NULL);
++  if (ret)
++    return ret;
++  drm_plane_helper_add(&kms->primary, &nvgpu_kms_plane_helper_funcs);
++
++  ret = drm_crtc_init_with_planes(drm, &kms->crtc, &kms->primary, NULL,
++                                  &nvgpu_kms_crtc_funcs, NULL);
++  if (ret)
++    return ret;
++  drm_crtc_helper_add(&kms->crtc, &nvgpu_kms_crtc_helper_funcs);
++
++  ret = drm_encoder_init(drm, &kms->encoder, &nvgpu_kms_encoder_funcs,
++                         DRM_MODE_ENCODER_VIRTUAL, NULL);
++  if (ret)
++    return ret;
++  kms->encoder.possible_crtcs = drm_crtc_mask(&kms->crtc);
++
++  ret = drm_connector_init(drm, &kms->connector, &nvgpu_kms_connector_funcs,
++                           DRM_MODE_CONNECTOR_VIRTUAL);
++  if (ret)
++    return ret;
++  drm_connector_helper_add(&kms->connector, &nvgpu_kms_connector_helper_funcs);
++  ret = drm_connector_attach_encoder(&kms->connector, &kms->encoder);
++  if (ret)
++    return ret;
++
++  drm_mode_config_reset(drm);
++  dri->kms = kms;
++  drm_info(drm, "desklab kms: virtual output, preferred %dx%d, modifiers "
++                "0x%016llx..0x%016llx\n",
++           nvgpu_kms_width, nvgpu_kms_height, kms->modifiers[5],
++           kms->modifiers[0]);
++  return 0;
++}
++
++/* After drm_dev_unregister(), before the last drm_dev_put(). */
++static void nvgpu_kms_fini(struct nvgpu_dri_dev *dri) {
++  struct nvgpu_kms *kms = dri->kms;
++  struct nvgpu_device *dev = dri->dev;
++  unsigned long flags;
++  int i;
++
++  if (!kms)
++    return;
++  spin_lock_irqsave(&dev->present_lock, flags);
++  if (dev->present_kms == kms)
++    dev->present_kms = NULL;
++  spin_unlock_irqrestore(&dev->present_lock, flags);
++  drm_atomic_helper_shutdown(dri->drm);
++  hrtimer_cancel(&kms->timer);
++  cancel_work_sync(&kms->put_work);
++  nvgpu_kms_send(kms, kms->event);
++  kms->event = NULL;
++  for (i = 0; i < NVGPU_KMS_HELD; i++) {
++    if (kms->held[i].fb)
++      drm_framebuffer_put(kms->held[i].fb);
++    kms->held[i].fb = NULL;
++  }
++  dri->kms = NULL;
++}
++
+ static long nvgpu_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
+                                      unsigned long arg) {
+   struct drm_file *file = filp->private_data;
+@@ -4806,7 +5421,9 @@
+     {
+       long ret = drm_ioctl(filp, cmd, arg);
+ 
+-      if (ret < 0)
++      /* With KMS, EBUSY (a flip still pending) and EINTR are normal. */
++      if (ret < 0 && ret != -EBUSY && ret != -EINTR && ret != -ERESTARTSYS &&
++          ret != -EAGAIN)
+         dev_warn_ratelimited(&nfd->dev->vdev->dev,
+                              "virtio-gpu-nv: core DRM ioctl nr=0x%02x answered "
+                              "locally with %ld\n",
+@@ -4868,6 +5485,21 @@
+     .patchlevel = 0,
+ };
+ 
++/* desklab (Exp 4): the same driver with a display output on the card node. */
++static const struct drm_driver nvgpu_drm_driver_kms = {
++    .driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_MODESET | DRIVER_ATOMIC,
++    /* Without this, a buffer this node exported cannot be imported back. */
++    .gem_prime_import = nvgpu_gem_prime_import,
++    .open = nvgpu_drm_open,
++    .postclose = nvgpu_drm_postclose,
++    .fops = &nvgpu_drm_fops,
++    .name = "nvidia-drm",
++    .desc = "NVIDIA DRM driver",
++    .major = 0,
++    .minor = 0,
++    .patchlevel = 0,
++};
++
+ static char *nvgpu_devnode(const struct device *dev, umode_t *mode) {
+   if (mode)
+     *mode = 0666;
+@@ -4973,17 +5605,33 @@
+      * necessarily the host's number. Nothing requires it to be: the ICD reads
+      * whichever node exists.
+      */
+-    drm = drm_dev_alloc(&nvgpu_drm_driver, pci_parent);
++    drm = drm_dev_alloc(nvgpu_kms_enable ? &nvgpu_drm_driver_kms
++                                         : &nvgpu_drm_driver,
++                        pci_parent);
+     if (IS_ERR(drm)) {
+       dev_warn(&dev->vdev->dev, "virtio-gpu-nv: drm_dev_alloc %s failed: %ld\n",
+                dri->name, PTR_ERR(drm));
+       continue;
+     }
+     drm->dev_private = dri;
++    dri->index = (u32)i;
++    dri->dev = dev;
++    if (nvgpu_kms_enable) {
++      int kret = nvgpu_kms_init(dri, drm);
++
++      if (kret) {
++        dev_warn(&dev->vdev->dev, "virtio-gpu-nv: kms init %s failed: %d\n",
++                 dri->name, kret);
++        dri->kms = NULL;
++        drm_dev_put(drm);
++        continue;
++      }
++    }
+ 
+     if (drm_dev_register(drm, 0) != 0) {
+       dev_warn(&dev->vdev->dev, "virtio-gpu-nv: drm_dev_register %s failed\n",
+                dri->name);
++      dri->kms = NULL;
+       drm_dev_put(drm);
+       continue;
+     }
+@@ -5011,6 +5659,7 @@
+     /* The core owns the node and everything under it, including the sysfs
+      * tree this used to build by hand. */
+     drm_dev_unregister(dri->drm);
++    nvgpu_kms_fini(dri);
+     drm_dev_put(dri->drm);
+     dri->drm = NULL;
+     dri->registered = false;

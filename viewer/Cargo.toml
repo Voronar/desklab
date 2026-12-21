@@ -1,0 +1,14 @@
+[package]
+name = "desklab-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Shows dma-buf frames from a dlp producer in a Wayland window, zero-copy"
+license = "Apache-2.0"
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1

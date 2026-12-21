@@ -1,0 +1,1512 @@
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -15,6 +15,10 @@
+ #include <linux/cdev.h>
+ #include <linux/completion.h>
+ #include <linux/dma-buf.h>
++#include <linux/dma-fence.h>
++#include <linux/dma-resv.h>
++#include <linux/sync_file.h>
++#include <linux/xarray.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
+ #include <linux/iosys-map.h>
+@@ -105,6 +109,11 @@
+ #define NVGPU_MSG_PRESENT 9
+ /* desklab: host -> guest on the event queue, what the viewer said (Exp 2 Step 2). */
+ #define NVGPU_MSG_PRESENT_EVENT 10
++/* desklab (Exp 4 fences): guest -> host, make or wait on a host
++ * semaphore-surface fence; host -> guest on the event queue, which made fences
++ * signalled. */
++#define NVGPU_MSG_FENCE 11
++#define NVGPU_MSG_FENCE_SIGNAL 12
+ 
+ /* "NVAL": opens the allocation-size section of a GET_SYS_FILES response. */
+ #define NVGPU_ALLOC_SIZE_MAGIC 0x4e56414cu
+@@ -224,6 +233,43 @@
+ } __packed;
+ 
+ /*
++ * desklab (Exp 4 fences): `MsgType::Fence` and `MsgType::FenceSignal`.
++ * protocol/src/messages.rs mirrors these.
++ */
++#define NVGPU_FENCE_OP_CREATE 1 /* make host fence `fence_id`, value `value` */
++#define NVGPU_FENCE_OP_WAIT 2   /* host waits on `fence_id` (0: none) then
++                                 * moves the semaphore value -> post_value */
++struct nvgpu_fence_req {
++  struct nvgpu_msg_hdr hdr; /* handle: the backend file owning the context */
++  __le32 op;
++  __le32 ctx_handle; /* host GEM handle of the fence context */
++  __le32 fence_id;   /* chosen by the guest */
++  __le32 timeout_ms; /* CREATE: as the ioctl's, 0 = the host default */
++  __le64 value;      /* CREATE: wait value; WAIT: pre-wait value */
++  __le64 post_value; /* WAIT: post-wait value */
++} __packed;
++
++/* nvgpu_fence_resp.flags: CREATE found the host fence already signalled; it is
++ * not watched and no FenceSignal follows. `status` is its sync_file status. */
++#define NVGPU_FENCE_SIGNALLED (1u << 0)
++struct nvgpu_fence_resp {
++  struct nvgpu_msg_hdr hdr;
++  __le32 flags;
++  __le32 status; /* s32: 1 signalled, < 0 signalled with an error */
++} __packed;
++
++#define NVGPU_FENCE_SIGNAL_MAX 8
++struct nvgpu_fence_signal {
++  struct nvgpu_msg_hdr hdr;
++  __le32 count;
++  __le32 pad;
++  struct {
++    __le32 id;
++    __le32 status; /* s32: 1, or a negative errno (-ETIMEDOUT) */
++  } e[NVGPU_FENCE_SIGNAL_MAX];
++} __packed;
++
++/*
+  * What read() on the render node returns for it: a driver-private DRM event.
+  * tools/present/nvgpu_present.h mirrors it. The file that presented last gets
+  * the events; Exp 4's KMS page-flip events will replace this for compositors.
+@@ -537,6 +583,20 @@
+ MODULE_PARM_DESC(claim_sync_fd, "GET_DEV_INFO reports supports_sync_fd");
+ 
+ /*
++ * desklab (Exp 4): forward the semaphore-surface fence ioctls (0x54..0x57) and
++ * report supports_semsurf/supports_sync_fd as the host does. Without them
++ * NVIDIA's EGL offers no EGL_ANDROID_native_fence_sync, and a client that hands
++ * its buffers over itself (Chrome) has nothing to order the compositor's reads
++ * after its rendering. 0 restores the render-only behaviour, for A/B runs.
++ */
++static int nvgpu_fences = 1;
++module_param_named(fences, nvgpu_fences, int, 0444);
++MODULE_PARM_DESC(fences, "desklab: forward NVIDIA semaphore-surface fences (default 1)");
++static int nvgpu_syncobj = 1;
++module_param_named(syncobj, nvgpu_syncobj, int, 0444);
++MODULE_PARM_DESC(syncobj, "desklab: DRM syncobjs on the node, with fences=1 (default 1)");
++
++/*
+  * Whether a wait on one of these descriptors can wait.
+  *
+  * On, `.poll` reports nothing until the host says a descriptor is readable, so
+@@ -748,6 +808,13 @@
+   struct nvgpu_kms *present_kms;
+   struct nvgpu_event_buf *event_bufs; /* defined with the event queue below */
+ 
++  /* desklab (Exp 4 fences): id -> struct nvgpu_fence still pending on the
++   * host. The table holds a reference until the host says it signalled. */
++  struct xarray fences;
++  u32 fence_next;
++  atomic64_t n_fence_made, n_fence_early, n_fence_signal, n_fence_err,
++      n_fence_unknown, n_wait_host, n_wait_guest, n_attach;
++
+   /* ── DRI device nodes ── */
+ #define NVGPU_MAX_DRI_DEVS 8
+   struct nvgpu_dri_dev dri_devs[NVGPU_MAX_DRI_DEVS];
+@@ -912,6 +979,8 @@
+   bool handle_is_out;
+   /* Offset of the u64 buffer size, used to size the proxy. -1 if none. */
+   s32 size_field_offset;
++  /* desklab: what the proxy stands for (0: NVKMS memory). */
++  u32 obj_type;
+ };
+ 
+ #define NVGPU_GEM_NO_FD (-1)
+@@ -951,6 +1020,9 @@
+ #define NVGPU_GEM_OBJECT_DMABUF 1
+ #define NVGPU_GEM_OBJECT_USERMEMORY 2
+ #define NVGPU_GEM_OBJECT_UNKNOWN 0x7fffffff
++/* desklab: a host semaphore-surface fence context, not memory. Ours only:
++ * GEM_IDENTIFY_OBJECT answers UNKNOWN for it. */
++#define NVGPU_GEM_OBJECT_FENCE_CTX 0x7ffffffe
+ 
+ struct nvgpu_gem_object {
+   struct drm_gem_object base;
+@@ -958,6 +1030,9 @@
+   u32 owner_handle; /* backend handle of the drm_file owning the host object */
+   u32 host_handle;  /* the GEM handle in the host's drm_file */
+   u32 obj_type;     /* what GEM_IDENTIFY_OBJECT answers */
++  /* NVGPU_GEM_OBJECT_FENCE_CTX: the dma_fence context its fences share, one
++   * per host context as on the host, with the wait value as the seqno. */
++  u64 fence_context;
+   /*
+    * Where the host's memory for this object sits in the shared window, and
+    * whether it has been put there yet. Placed on the first map and not before:
+@@ -1064,6 +1139,41 @@
+ };
+ 
+ /*
++ * desklab (Exp 4): struct drm_nvidia_semsurf_fence_ctx_create_params:
++ *   u64 index; u64 nvkms_params_ptr; u64 nvkms_params_size;
++ *   u32 handle OUT; u32 __pad.
++ * The NVKMS block (NvKmsKapiPrivImportSemaphoreSurfaceParams) names the RM
++ * client and the semaphore surface by handle, which mean the same on both
++ * sides, so there is no descriptor to swap. The host makes a GEM object for
++ * the context; the guest's proxy carries a dma_fence context of its own.
++ */
++static const struct nvgpu_gem_nested_desc nvgpu_semsurf_ctx_create = {
++    .size = 32,
++    .ptr_offset = 8,
++    .size_offset = 16,
++    .fd_offset = NVGPU_GEM_NO_FD,
++    .handle_offset = 24,
++    .handle_is_out = true,
++    .size_field_offset = NVGPU_GEM_NO_FIELD,
++    .obj_type = NVGPU_GEM_OBJECT_FENCE_CTX,
++};
++
++/* desklab (Exp 4): the other three, answered further down. */
++#define DRM_NVIDIA_SEMSURF_FENCE_CTX_CREATE 0x14 /* abs nr 0x54 */
++#define DRM_NVIDIA_SEMSURF_FENCE_CREATE 0x15     /* abs nr 0x55 */
++#define DRM_NVIDIA_SEMSURF_FENCE_WAIT 0x16       /* abs nr 0x56 */
++#define DRM_NVIDIA_SEMSURF_FENCE_ATTACH 0x17     /* abs nr 0x57 */
++static long nvgpu_semsurf_fence_create(struct nvgpu_fd *nfd,
++                                       struct drm_file *file, unsigned int cmd,
++                                       void __user *uarg);
++static long nvgpu_semsurf_fence_wait(struct nvgpu_fd *nfd,
++                                     struct drm_file *file, unsigned int cmd,
++                                     void __user *uarg);
++static long nvgpu_semsurf_fence_attach(struct nvgpu_fd *nfd,
++                                       struct drm_file *file, unsigned int cmd,
++                                       void __user *uarg);
++
++/*
+  * struct drm_version — UAPI, stable since DRM was upstreamed.
+  * Copy of include/uapi/drm/drm.h:struct drm_version so we need
+  * no DRM kernel headers.
+@@ -1200,8 +1310,17 @@
+      * the host's, and the ICD matches a DRM node to an RM device by gpu_id.
+      */
+     info[3] = nvgpu_claim_alloc;   /* supports_alloc */
+-    info[7] = nvgpu_claim_sync_fd; /* supports_sync_fd */
+-    info[8] = 0;                   /* supports_semsurf */
++    /*
++     * desklab (Exp 4): with `fences` on, SEMSURF_FENCE_* are forwarded, so
++     * both fence bits are the host's own answer (it sets them together).
++     */
++    if (nvgpu_fences) {
++      info[7] = dri->dev_info[7] && dri->dev_info[8]; /* supports_sync_fd */
++      info[8] = info[7];                              /* supports_semsurf */
++    } else {
++      info[7] = nvgpu_claim_sync_fd; /* supports_sync_fd */
++      info[8] = 0;                   /* supports_semsurf */
++    }
+ 
+     /*
+      * primary_index is the number of the DRM node this device is, and it has
+@@ -1396,6 +1515,25 @@
+     return nvgpu_ioctl_drm_gem_nested(nfd, file, cmd, uarg,
+                                       &nvgpu_gem_export_dmabuf);
+ 
++  /* desklab (Exp 4): semaphore-surface fences. */
++  case DRM_NVIDIA_SEMSURF_FENCE_CTX_CREATE:
++    if (!file || !nvgpu_fences)
++      return -ENOTTY;
++    return nvgpu_ioctl_drm_gem_nested(nfd, file, cmd, uarg,
++                                      &nvgpu_semsurf_ctx_create);
++  case DRM_NVIDIA_SEMSURF_FENCE_CREATE:
++    if (!file || !nvgpu_fences)
++      return -ENOTTY;
++    return nvgpu_semsurf_fence_create(nfd, file, cmd, uarg);
++  case DRM_NVIDIA_SEMSURF_FENCE_WAIT:
++    if (!file || !nvgpu_fences)
++      return -ENOTTY;
++    return nvgpu_semsurf_fence_wait(nfd, file, cmd, uarg);
++  case DRM_NVIDIA_SEMSURF_FENCE_ATTACH:
++    if (!file || !nvgpu_fences)
++      return -ENOTTY;
++    return nvgpu_semsurf_fence_attach(nfd, file, cmd, uarg);
++
+   default:
+     /*
+      * Named rather than silently refused. An ioctl this stub does not answer
+@@ -1591,7 +1729,8 @@
+ struct nvgpu_event_buf {
+   union {
+     struct nvgpu_msg_hdr hdr;
+-    struct nvgpu_present_event present; /* desklab: the largest message */
++    struct nvgpu_present_event present; /* desklab */
++    struct nvgpu_fence_signal fence;    /* desklab: the largest message */
+   };
+ };
+ 
+@@ -1677,6 +1816,112 @@
+   spin_unlock_irqrestore(&dev->present_lock, flags);
+ }
+ 
++/* ───────── desklab (Exp 4): host semaphore-surface fences ─────────
++ *
++ * NVIDIA's userspace makes a sync_file with SEMSURF_FENCE_CREATE when it has a
++ * fence to give away (EGL_ANDROID_native_fence_sync, Vulkan sync-fd exports),
++ * waits on one with SEMSURF_FENCE_WAIT, and puts one on a buffer with
++ * SEMSURF_FENCE_ATTACH. The semaphore is host RM memory that the host's
++ * nvidia-drm watches, so the fence that matters is the host's: the backend
++ * makes it and keeps its sync_file, and this side stands a dma_fence in front
++ * of it, signalled when the backend says the host's signalled (FenceSignal on
++ * the event queue).
++ *
++ * The guest picks the id and enters the fence in `dev->fences` before asking,
++ * so a signal that overtakes the reply still finds it.
++ */
++struct nvgpu_fence {
++  struct dma_fence base; /* first: dma_fence_free() frees this pointer */
++  spinlock_t lock;
++  u32 id;
++};
++
++static const char *nvgpu_fence_driver_name(struct dma_fence *f) {
++  return "virtio-gpu-nv";
++}
++
++static const char *nvgpu_fence_timeline_name(struct dma_fence *f) {
++  return "host-semsurf";
++}
++
++static const struct dma_fence_ops nvgpu_fence_ops = {
++    .get_driver_name = nvgpu_fence_driver_name,
++    .get_timeline_name = nvgpu_fence_timeline_name,
++};
++
++#define to_nvgpu_fence(f) container_of(f, struct nvgpu_fence, base)
++
++/* Take fence `id` out of the table and signal it. Any context. */
++static void nvgpu_fence_signal_id(struct nvgpu_device *dev, u32 id,
++                                  int status) {
++  struct nvgpu_fence *f;
++  unsigned long flags;
++
++  xa_lock_irqsave(&dev->fences, flags);
++  f = __xa_erase(&dev->fences, id);
++  xa_unlock_irqrestore(&dev->fences, flags);
++  if (!f) {
++    atomic64_inc(&dev->n_fence_unknown);
++    return;
++  }
++  if (status < 0) {
++    atomic64_inc(&dev->n_fence_err);
++    dma_fence_set_error(&f->base, status);
++  }
++  atomic64_inc(&dev->n_fence_signal);
++  dma_fence_signal(&f->base);
++  dma_fence_put(&f->base); /* the table's */
++}
++
++static void nvgpu_fence_signal_msg(struct nvgpu_device *dev,
++                                   const struct nvgpu_fence_signal *m,
++                                   unsigned int len) {
++  u32 n = min_t(u32, le32_to_cpu(m->count), NVGPU_FENCE_SIGNAL_MAX);
++  u32 i;
++
++  n = min_t(u32, n, (len - offsetof(struct nvgpu_fence_signal, e)) /
++                        sizeof(m->e[0]));
++  for (i = 0; i < n; i++)
++    nvgpu_fence_signal_id(dev, le32_to_cpu(m->e[i].id),
++                          (s32)le32_to_cpu(m->e[i].status));
++}
++
++/*
++ * desklab: the counters, readable as /sys/module/virtio_gpu_nv/parameters/
++ * fence_stats while the device is bound (one device per guest in practice).
++ */
++static struct nvgpu_device *nvgpu_fence_stats_dev;
++
++static int nvgpu_fence_stats_get(char *buf, const struct kernel_param *kp) {
++  struct nvgpu_device *dev = READ_ONCE(nvgpu_fence_stats_dev);
++
++  if (!dev)
++    return sysfs_emit(buf, "no device\n");
++  return sysfs_emit(
++      buf,
++      "made %lld early %lld signalled %lld errors %lld unknown %lld "
++      "wait_host %lld wait_guest %lld attach %lld\n",
++      atomic64_read(&dev->n_fence_made), atomic64_read(&dev->n_fence_early),
++      atomic64_read(&dev->n_fence_signal), atomic64_read(&dev->n_fence_err),
++      atomic64_read(&dev->n_fence_unknown), atomic64_read(&dev->n_wait_host),
++      atomic64_read(&dev->n_wait_guest), atomic64_read(&dev->n_attach));
++}
++
++static const struct kernel_param_ops nvgpu_fence_stats_ops = {
++    .get = nvgpu_fence_stats_get,
++};
++module_param_cb(fence_stats, &nvgpu_fence_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(fence_stats, "desklab: fence counters (read-only)");
++
++/* The device is going: nothing will signal what is left, so fail it. */
++static void nvgpu_fences_fail_all(struct nvgpu_device *dev) {
++  struct nvgpu_fence *f;
++  unsigned long id;
++
++  xa_for_each(&dev->fences, id, f)
++    nvgpu_fence_signal_id(dev, (u32)id, -ENODEV);
++}
++
+ static void nvgpu_event_vq_cb(struct virtqueue *vq) {
+   struct nvgpu_device *dev = vq->vdev->priv;
+   struct nvgpu_event_buf *buf;
+@@ -1689,6 +1934,9 @@
+     else if (len >= sizeof(buf->present) &&
+              le32_to_cpu(buf->hdr.msg_type) == NVGPU_MSG_PRESENT_EVENT)
+       nvgpu_present_event_deliver(dev, &buf->present);
++    else if (len >= offsetof(struct nvgpu_fence_signal, e) &&
++             le32_to_cpu(buf->hdr.msg_type) == NVGPU_MSG_FENCE_SIGNAL)
++      nvgpu_fence_signal_msg(dev, &buf->fence, len);
+     else if (len)
+       dev_warn_ratelimited(&dev->vdev->dev,
+                            "virtio-gpu-nv: event queue carried msg_type %u\n",
+@@ -3992,9 +4240,10 @@
+  * framebuffer dimensions against, so it has to be at least the real buffer.
+  * Page-aligned because the core rejects an object smaller than a page.
+  */
+-static int nvgpu_gem_proxy_create(struct drm_file *file, struct nvgpu_fd *nfd,
+-                                  u32 host_handle, size_t size,
+-                                  u32 *guest_handle) {
++static int nvgpu_gem_proxy_create_type(struct drm_file *file,
++                                       struct nvgpu_fd *nfd, u32 host_handle,
++                                       size_t size, u32 obj_type,
++                                       u32 *guest_handle) {
+   struct nvgpu_gem_object *ng;
+   int ret;
+ 
+@@ -4012,7 +4261,9 @@
+   ng->dev = nfd->dev;
+   ng->owner_handle = nfd->handle;
+   ng->host_handle = host_handle;
+-  ng->obj_type = NVGPU_GEM_OBJECT_NVKMS;
++  ng->obj_type = obj_type;
++  if (obj_type == NVGPU_GEM_OBJECT_FENCE_CTX)
++    ng->fence_context = dma_fence_context_alloc(1);
+ 
+   ret = drm_gem_handle_create(file, &ng->base, guest_handle);
+   /* The handle holds the only reference now, or nothing does and it is freed. */
+@@ -4020,6 +4271,13 @@
+   return ret;
+ }
+ 
++static int nvgpu_gem_proxy_create(struct drm_file *file, struct nvgpu_fd *nfd,
++                                  u32 host_handle, size_t size,
++                                  u32 *guest_handle) {
++  return nvgpu_gem_proxy_create_type(file, nfd, host_handle, size,
++                                     NVGPU_GEM_OBJECT_NVKMS, guest_handle);
++}
++
+ /*
+  * Guest handle → the host handle it stands for, and the backend handle to
+  * forward on. Fails for anything that is not one of our proxies rather than
+@@ -4065,7 +4323,8 @@
+     return -EFAULT;
+ 
+   obj = drm_gem_object_lookup(file, p.handle);
+-  if (obj && obj->funcs == &nvgpu_gem_funcs)
++  if (obj && obj->funcs == &nvgpu_gem_funcs &&
++      to_nvgpu_gem(obj)->obj_type != NVGPU_GEM_OBJECT_FENCE_CTX)
+     p.object_type = to_nvgpu_gem(obj)->obj_type;
+   else
+     p.object_type = NVGPU_GEM_OBJECT_UNKNOWN;
+@@ -4077,6 +4336,332 @@
+   return 0;
+ }
+ 
++/* ───────── desklab (Exp 4): the semaphore-surface fence ioctls ─────────
++ *
++ * Their parameter structs, from NVIDIA's nv_drm_common_ioctl.h. All 24 bytes.
++ */
++struct nvgpu_semsurf_fence_create_params {
++  __u32 fence_context_handle;
++  __u32 timeout_value_ms;
++  __u64 wait_value;
++  __s32 fd; /* OUT */
++  __u32 __pad;
++};
++
++struct nvgpu_semsurf_fence_wait_params {
++  __u32 fence_context_handle;
++  __s32 fd;
++  __u64 pre_wait_value;
++  __u64 post_wait_value;
++};
++
++struct nvgpu_semsurf_fence_attach_params {
++  __u32 handle;
++  __u32 fence_context_handle;
++  __u32 timeout_value_ms;
++  __u32 shared;
++  __u64 wait_value;
++};
++
++/* A fence context proxy of this file, with a reference, or NULL. */
++static struct nvgpu_gem_object *nvgpu_fence_ctx_lookup(struct drm_file *file,
++                                                       u32 handle) {
++  struct drm_gem_object *obj = drm_gem_object_lookup(file, handle);
++
++  if (!obj)
++    return NULL;
++  if (obj->funcs != &nvgpu_gem_funcs ||
++      to_nvgpu_gem(obj)->obj_type != NVGPU_GEM_OBJECT_FENCE_CTX) {
++    drm_gem_object_put(obj);
++    return NULL;
++  }
++  return to_nvgpu_gem(obj);
++}
++
++static int nvgpu_fence_send(struct nvgpu_device *dev,
++                            struct nvgpu_gem_object *ctx, u32 op, u32 id,
++                            u32 timeout_ms, u64 value, u64 post_value,
++                            struct nvgpu_fence_resp *resp) {
++  struct nvgpu_fence_req req = {};
++  int ret;
++
++  req.hdr.msg_type = cpu_to_le32(NVGPU_MSG_FENCE);
++  req.hdr.handle = cpu_to_le32(ctx->owner_handle);
++  req.op = cpu_to_le32(op);
++  req.ctx_handle = cpu_to_le32(ctx->host_handle);
++  req.fence_id = cpu_to_le32(id);
++  req.timeout_ms = cpu_to_le32(timeout_ms);
++  req.value = cpu_to_le64(value);
++  req.post_value = cpu_to_le64(post_value);
++
++  memset(resp, 0, sizeof(*resp));
++  ret = nvgpu_send_recv(dev, &req, sizeof(req), resp, sizeof(*resp));
++  if (ret < 0)
++    return ret;
++  return (s32)le32_to_cpu(resp->hdr.status);
++}
++
++/*
++ * A guest fence for host fence (ctx, value), made on the host before this
++ * returns. The caller holds one reference; the table holds another until the
++ * host's fence signals.
++ */
++static struct nvgpu_fence *nvgpu_fence_make(struct nvgpu_device *dev,
++                                            struct nvgpu_gem_object *ctx,
++                                            u64 value, u32 timeout_ms) {
++  struct nvgpu_fence_resp resp;
++  struct nvgpu_fence *f;
++  unsigned long flags;
++  int ret;
++
++  f = kzalloc(sizeof(*f), GFP_KERNEL);
++  if (!f)
++    return ERR_PTR(-ENOMEM);
++  spin_lock_init(&f->lock);
++  dma_fence_init64(&f->base, &nvgpu_fence_ops, &f->lock, ctx->fence_context,
++                   value);
++  dma_fence_get(&f->base); /* the table's */
++  ret = xa_alloc_cyclic_irq(&dev->fences, &f->id, f, xa_limit_32b,
++                            &dev->fence_next, GFP_KERNEL);
++  if (ret < 0) {
++    dma_fence_put(&f->base);
++    dma_fence_put(&f->base);
++    return ERR_PTR(ret);
++  }
++
++  ret = nvgpu_fence_send(dev, ctx, NVGPU_FENCE_OP_CREATE, f->id, timeout_ms,
++                         value, 0, &resp);
++  if (ret < 0) {
++    /* Never made, so never published: take it back out quietly. */
++    xa_lock_irqsave(&dev->fences, flags);
++    __xa_erase(&dev->fences, f->id);
++    xa_unlock_irqrestore(&dev->fences, flags);
++    dma_fence_put(&f->base);
++    dma_fence_put(&f->base);
++    dev_warn_ratelimited(&dev->vdev->dev,
++                         "virtio-gpu-nv: host would not make a fence: %d\n",
++                         ret);
++    return ERR_PTR(ret);
++  }
++  atomic64_inc(&dev->n_fence_made);
++  if (le32_to_cpu(resp.flags) & NVGPU_FENCE_SIGNALLED) {
++    atomic64_inc(&dev->n_fence_early);
++    nvgpu_fence_signal_id(dev, f->id, (s32)le32_to_cpu(resp.status));
++  }
++  return f;
++}
++
++static long nvgpu_semsurf_fence_create(struct nvgpu_fd *nfd,
++                                       struct drm_file *file, unsigned int cmd,
++                                       void __user *uarg) {
++  struct nvgpu_semsurf_fence_create_params p;
++  struct nvgpu_gem_object *ctx;
++  struct sync_file *sf;
++  struct nvgpu_fence *f;
++  int fd, ret;
++
++  if (_IOC_SIZE(cmd) != sizeof(p))
++    return -EINVAL;
++  if (copy_from_user(&p, uarg, sizeof(p)))
++    return -EFAULT;
++  if (p.__pad)
++    return -EINVAL;
++
++  ctx = nvgpu_fence_ctx_lookup(file, p.fence_context_handle);
++  if (!ctx)
++    return -EINVAL;
++
++  f = nvgpu_fence_make(nfd->dev, ctx, p.wait_value, p.timeout_value_ms);
++  drm_gem_object_put(&ctx->base);
++  if (IS_ERR(f))
++    return PTR_ERR(f);
++
++  fd = get_unused_fd_flags(O_CLOEXEC);
++  if (fd < 0) {
++    ret = fd;
++    goto out;
++  }
++  sf = sync_file_create(&f->base);
++  if (!sf) {
++    put_unused_fd(fd);
++    ret = -ENOMEM;
++    goto out;
++  }
++  p.fd = fd;
++  if (copy_to_user(uarg, &p, sizeof(p))) {
++    fput(sf->file);
++    put_unused_fd(fd);
++    ret = -EFAULT;
++    goto out;
++  }
++  fd_install(fd, sf->file);
++  ret = 0;
++out:
++  dma_fence_put(&f->base);
++  return ret;
++}
++
++/*
++ * A wait the guest has to do itself: the fence is not one the host has (a
++ * merged sync_file, a syncobj's, another driver's). Once it signals, the
++ * backend moves the semaphore on as if the host had waited.
++ */
++struct nvgpu_fence_wait {
++  struct dma_fence_cb cb;
++  struct work_struct work;
++  struct dma_fence *fence;
++  struct nvgpu_device *dev;
++  struct nvgpu_gem_object *ctx; /* holds a reference */
++  u64 pre, post;
++};
++
++static void nvgpu_fence_wait_work(struct work_struct *work) {
++  struct nvgpu_fence_wait *w = container_of(work, struct nvgpu_fence_wait, work);
++  struct nvgpu_fence_resp resp;
++  int ret;
++
++  ret = nvgpu_fence_send(w->dev, w->ctx, NVGPU_FENCE_OP_WAIT, 0, 0, w->pre,
++                         w->post, &resp);
++  if (ret < 0)
++    dev_warn_ratelimited(&w->dev->vdev->dev,
++                         "virtio-gpu-nv: host would not take a fence wait: %d\n",
++                         ret);
++  dma_fence_put(w->fence);
++  drm_gem_object_put(&w->ctx->base);
++  kfree(w);
++}
++
++static void nvgpu_fence_wait_cb(struct dma_fence *fence, struct dma_fence_cb *cb) {
++  struct nvgpu_fence_wait *w = container_of(cb, struct nvgpu_fence_wait, cb);
++
++  /* Maybe in an interrupt: the send sleeps, so it goes to a worker. */
++  queue_work(system_highpri_wq, &w->work);
++}
++
++/*
++ * As the host's: errors are logged, not returned. NVIDIA's ioctl answers 0 for
++ * a wait it could not set up, and userspace is written against that.
++ */
++static long nvgpu_semsurf_fence_wait(struct nvgpu_fd *nfd,
++                                     struct drm_file *file, unsigned int cmd,
++                                     void __user *uarg) {
++  struct nvgpu_device *dev = nfd->dev;
++  struct nvgpu_semsurf_fence_wait_params p;
++  struct nvgpu_gem_object *ctx;
++  struct nvgpu_fence_resp resp;
++  struct nvgpu_fence_wait *w;
++  struct dma_fence *fence;
++  int ret;
++
++  if (_IOC_SIZE(cmd) != sizeof(p))
++    return -EINVAL;
++  if (copy_from_user(&p, uarg, sizeof(p)))
++    return -EFAULT;
++  if (p.pre_wait_value >= p.post_wait_value) {
++    dev_warn_ratelimited(&dev->vdev->dev,
++                         "virtio-gpu-nv: fence wait %llu -> %llu goes backwards\n",
++                         p.pre_wait_value, p.post_wait_value);
++    return 0;
++  }
++  ctx = nvgpu_fence_ctx_lookup(file, p.fence_context_handle);
++  if (!ctx)
++    return 0;
++  fence = sync_file_get_fence(p.fd);
++  if (!fence) {
++    drm_gem_object_put(&ctx->base);
++    return 0;
++  }
++
++  /* One of ours the host still has: let the host wait on its own fence. */
++  if (fence->ops == &nvgpu_fence_ops || dma_fence_is_signaled(fence)) {
++    u32 id = fence->ops == &nvgpu_fence_ops && !dma_fence_is_signaled(fence)
++                 ? to_nvgpu_fence(fence)->id
++                 : 0;
++
++    atomic64_inc(&dev->n_wait_host);
++    ret = nvgpu_fence_send(dev, ctx, NVGPU_FENCE_OP_WAIT, id, 0,
++                           p.pre_wait_value, p.post_wait_value, &resp);
++    if (ret < 0)
++      dev_warn_ratelimited(&dev->vdev->dev,
++                           "virtio-gpu-nv: host would not take a fence wait: %d\n",
++                           ret);
++    dma_fence_put(fence);
++    drm_gem_object_put(&ctx->base);
++    return 0;
++  }
++
++  atomic64_inc(&dev->n_wait_guest);
++  w = kzalloc(sizeof(*w), GFP_KERNEL);
++  if (!w) {
++    dma_fence_put(fence);
++    drm_gem_object_put(&ctx->base);
++    return 0;
++  }
++  INIT_WORK(&w->work, nvgpu_fence_wait_work);
++  w->fence = fence; /* the reference sync_file_get_fence() gave us */
++  w->dev = dev;
++  w->ctx = ctx;     /* and the lookup's */
++  w->pre = p.pre_wait_value;
++  w->post = p.post_wait_value;
++  if (dma_fence_add_callback(fence, &w->cb, nvgpu_fence_wait_cb))
++    nvgpu_fence_wait_work(&w->work); /* signalled meanwhile */
++  return 0;
++}
++
++static long nvgpu_semsurf_fence_attach(struct nvgpu_fd *nfd,
++                                       struct drm_file *file, unsigned int cmd,
++                                       void __user *uarg) {
++  struct nvgpu_semsurf_fence_attach_params p;
++  struct nvgpu_gem_object *ctx;
++  struct drm_gem_object *obj;
++  struct nvgpu_fence *f;
++  int ret;
++
++  if (_IOC_SIZE(cmd) != sizeof(p))
++    return -EINVAL;
++  if (copy_from_user(&p, uarg, sizeof(p)))
++    return -EFAULT;
++
++  obj = drm_gem_object_lookup(file, p.handle);
++  if (!obj)
++    return -EINVAL;
++  if (obj->funcs != &nvgpu_gem_funcs ||
++      to_nvgpu_gem(obj)->obj_type == NVGPU_GEM_OBJECT_FENCE_CTX) {
++    drm_gem_object_put(obj);
++    return -EINVAL;
++  }
++  ctx = nvgpu_fence_ctx_lookup(file, p.fence_context_handle);
++  if (!ctx) {
++    drm_gem_object_put(obj);
++    return -EINVAL;
++  }
++
++  f = nvgpu_fence_make(nfd->dev, ctx, p.wait_value, p.timeout_value_ms);
++  drm_gem_object_put(&ctx->base);
++  if (IS_ERR(f)) {
++    drm_gem_object_put(obj);
++    return PTR_ERR(f);
++  }
++
++  /*
++   * On the proxy's reservation, which its dma-buf shares: a compositor polling
++   * the dma-buf, and this driver's own KMS commit (prepare_fb), wait on it.
++   */
++  ret = dma_resv_lock_interruptible(obj->resv, NULL);
++  if (!ret) {
++    ret = dma_resv_reserve_fences(obj->resv, 1);
++    if (!ret)
++      dma_resv_add_fence(obj->resv, &f->base,
++                         p.shared ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE);
++    dma_resv_unlock(obj->resv);
++  }
++  if (!ret)
++    atomic64_inc(&nfd->dev->n_attach);
++  dma_fence_put(&f->base);
++  drm_gem_object_put(obj);
++  return ret;
++}
++
+ /* ───────── nvidia-drm GEM ioctls with a nested parameter block ─────────
+  *
+  * GEM_IMPORT_NVKMS_MEMORY and GEM_EXPORT_DMABUF_MEMORY both hold a userspace
+@@ -4249,8 +4834,9 @@
+         if (d->size_field_offset != NVGPU_GEM_NO_FIELD)
+           obj_size = get_unaligned_le64(out + d->size_field_offset);
+ 
+-        cret = nvgpu_gem_proxy_create(file, nfd, host_handle, (size_t)obj_size,
+-                                      &guest_handle);
++        cret = nvgpu_gem_proxy_create_type(file, nfd, host_handle,
++                                           (size_t)obj_size, d->obj_type,
++                                           &guest_handle);
+         if (cret) {
+           struct nvgpu_drm_gem_close close = {.handle = host_handle};
+ 
+@@ -5422,8 +6008,9 @@
+       long ret = drm_ioctl(filp, cmd, arg);
+ 
+       /* With KMS, EBUSY (a flip still pending) and EINTR are normal. */
++      /* And ETIME: a syncobj wait that timed out, which is how they poll. */
+       if (ret < 0 && ret != -EBUSY && ret != -EINTR && ret != -ERESTARTSYS &&
+-          ret != -EAGAIN)
++          ret != -EAGAIN && ret != -ETIME)
+         dev_warn_ratelimited(&nfd->dev->vdev->dev,
+                              "virtio-gpu-nv: core DRM ioctl nr=0x%02x answered "
+                              "locally with %ld\n",
+@@ -5471,7 +6058,7 @@
+     .llseek = noop_llseek,
+ };
+ 
+-static const struct drm_driver nvgpu_drm_driver = {
++static struct drm_driver nvgpu_drm_driver = {
+     .driver_features = DRIVER_GEM | DRIVER_RENDER,
+     /* Without this, a buffer this node exported cannot be imported back. */
+     .gem_prime_import = nvgpu_gem_prime_import,
+@@ -5486,7 +6073,7 @@
+ };
+ 
+ /* desklab (Exp 4): the same driver with a display output on the card node. */
+-static const struct drm_driver nvgpu_drm_driver_kms = {
++static struct drm_driver nvgpu_drm_driver_kms = {
+     .driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_MODESET | DRIVER_ATOMIC,
+     /* Without this, a buffer this node exported cannot be imported back. */
+     .gem_prime_import = nvgpu_gem_prime_import,
+@@ -5605,6 +6192,15 @@
+      * necessarily the host's number. Nothing requires it to be: the ICD reads
+      * whichever node exists.
+      */
++    /*
++     * desklab (Exp 4): syncobjs are the core's own, built on dma_fence, so
++     * with fences forwarded they work here unchanged. A compositor needs them
++     * (and SYNCOBJ_EVENTFD) to offer wp_linux_drm_syncobj_v1 to its clients.
++     */
++    if (nvgpu_fences && nvgpu_syncobj) {
++      nvgpu_drm_driver.driver_features |= DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE;
++      nvgpu_drm_driver_kms.driver_features |= DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE;
++    }
+     drm = drm_dev_alloc(nvgpu_kms_enable ? &nvgpu_drm_driver_kms
+                                          : &nvgpu_drm_driver,
+                         pci_parent);
+@@ -6411,6 +7007,8 @@
+   INIT_LIST_HEAD(&dev->fds);
+   spin_lock_init(&dev->fds_lock);
+   spin_lock_init(&dev->present_lock);
++  xa_init_flags(&dev->fences, XA_FLAGS_ALLOC1 | XA_FLAGS_LOCK_IRQ);
++  WRITE_ONCE(nvgpu_fence_stats_dev, dev);
+ 
+   /* Find virtqueues */
+   ret = virtio_find_vqs(vdev, 2, vqs, vqs_info, NULL);
+@@ -6703,6 +7301,18 @@
+   /* After the reset: the queue is quiet, so the buffers cannot be in use. */
+   kfree(dev->event_bufs);
+   dev->event_bufs = NULL;
++  /* desklab: and no FenceSignal can come for what is still pending. */
++  dev_info(&vdev->dev,
++           "virtio-gpu-nv: fences made %lld (early %lld), signalled %lld "
++           "(errors %lld, unknown %lld), waits host %lld guest %lld, "
++           "attached %lld\n",
++           atomic64_read(&dev->n_fence_made), atomic64_read(&dev->n_fence_early),
++           atomic64_read(&dev->n_fence_signal), atomic64_read(&dev->n_fence_err),
++           atomic64_read(&dev->n_fence_unknown), atomic64_read(&dev->n_wait_host),
++           atomic64_read(&dev->n_wait_guest), atomic64_read(&dev->n_attach));
++  nvgpu_fences_fail_all(dev);
++  xa_destroy(&dev->fences);
++  WRITE_ONCE(nvgpu_fence_stats_dev, NULL);
+ 
+   nvgpu_dri_cleanup(dev);
+   nvgpu_module_sysfs_cleanup();
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -77,6 +77,13 @@
+     /// (header included). The guest driver turns it into a DRM event for the
+     /// file that presented last.
+     PresentEvent = 10,
++    /// Guest → host (desklab, Exp 4 fences): make a host semaphore-surface
++    /// fence or wait on one (`FenceReq`). `MsgHeader::handle` is the file that
++    /// owns the fence context; the reply carries a `FenceResp`.
++    Fence = 11,
++    /// Host → guest, on the event queue (desklab, Exp 4 fences): host fences
++    /// made by `Fence` CREATE have signalled. A `FenceSignalMsg`.
++    FenceSignal = 12,
+ }
+ 
+ impl MsgType {
+@@ -93,6 +100,8 @@
+             8 => Self::EventReady,
+             9 => Self::Present,
+             10 => Self::PresentEvent,
++            11 => Self::Fence,
++            12 => Self::FenceSignal,
+             _ => return None,
+         })
+     }
+@@ -384,6 +393,68 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
++// desklab (Exp 4): semaphore-surface fences
++// ---------------------------------------------------------------------------
++
++/// `FenceReq::op`: make host fence `fence_id` for (`ctx_handle`, `value`).
++pub const FENCE_OP_CREATE: u32 = 1;
++/// `FenceReq::op`: when `fence_id` (0: none, or already signalled) signals,
++/// move the context's semaphore from `value` to `post_value`.
++pub const FENCE_OP_WAIT: u32 = 2;
++
++/// Request payload for `MsgType::Fence`, following a `MsgHeader`. Mirrors
++/// `struct nvgpu_fence_req` in the guest driver.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct FenceReq {
++    pub op: u32,
++    /// Host GEM handle of the fence context, in the header's file.
++    pub ctx_handle: u32,
++    /// Chosen by the guest, so a signal can't overtake the reply.
++    pub fence_id: u32,
++    /// CREATE: the ioctl's `timeout_value_ms` (0: the host default).
++    pub timeout_ms: u32,
++    /// CREATE: the wait value. WAIT: the pre-wait value.
++    pub value: u64,
++    /// WAIT: the post-wait value.
++    pub post_value: u64,
++}
++
++/// `FenceResp::flags`: CREATE found the fence already signalled, so it is not
++/// watched and no `FenceSignal` follows.
++pub const FENCE_SIGNALLED: u32 = 1 << 0;
++
++/// Response payload for `MsgType::Fence`, following a `MsgHeader`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct FenceResp {
++    pub flags: u32,
++    /// With `FENCE_SIGNALLED`: 1, or a negative errno.
++    pub status: i32,
++}
++
++pub const FENCE_SIGNAL_MAX: usize = 8;
++
++/// One signalled fence: its id and its sync_file status (1, or -errno).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct FenceSignalEntry {
++    pub id: u32,
++    pub status: i32,
++}
++
++/// The whole event-queue message for `MsgType::FenceSignal`. Mirrors
++/// `struct nvgpu_fence_signal` in the guest driver.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct FenceSignalMsg {
++    pub hdr: MsgHeader,
++    pub count: u32,
++    pub pad: u32,
++    pub e: [FenceSignalEntry; FENCE_SIGNAL_MAX],
++}
++
++// ---------------------------------------------------------------------------
+ // GET_PROC_FILES / GET_SYS_FILES
+ // ---------------------------------------------------------------------------
+ 
+@@ -420,6 +491,9 @@
+     assert!(size_of::<PresentReq>() == 88);
+     assert!(size_of::<PresentResp>() == 8);
+     assert!(size_of::<PresentEventMsg>() == 48);
++    assert!(size_of::<FenceReq>() == 32);
++    assert!(size_of::<FenceResp>() == 8);
++    assert!(size_of::<FenceSignalMsg>() == 88);
+ };
+ 
+ #[cfg(test)]
+@@ -479,10 +553,12 @@
+             MsgType::EventReady,
+             MsgType::Present,
+             MsgType::PresentEvent,
++            MsgType::Fence,
++            MsgType::FenceSignal,
+         ] {
+             assert_eq!(MsgType::from_u32(t as u32), Some(t));
+         }
+         assert_eq!(MsgType::from_u32(0), None);
+-        assert_eq!(MsgType::from_u32(11), None);
++        assert_eq!(MsgType::from_u32(13), None);
+     }
+ }
+--- a/device/src/lib.rs
++++ b/device/src/lib.rs
+@@ -16,6 +16,7 @@
+ pub mod nvidia;
+ pub mod posture;
+ pub mod present;
++pub mod fence;
+ pub mod replay;
+ pub mod sandbox;
+ pub mod shm;
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -333,6 +333,8 @@
+     host: Box<dyn HostDriver>,
+     /// desklab (Exp 2): where presented guest buffers go; None refuses Present.
+     presenter: Option<crate::present::Presenter>,
++    /// desklab (Exp 4): host semaphore-surface fences the guest follows.
++    fences: std::sync::Arc<crate::fence::FenceWatch>,
+     /// Video memory charged to this guest, against its limit. See
+     /// `crate::vram`. `Vram::new(None)` is no limit, which is what a VMM that
+     /// never sets one gets.
+@@ -423,6 +425,7 @@
+             abi: None,
+             host: Box::new(RealHost),
+             presenter: None,
++            fences: crate::fence::FenceWatch::new().expect("fence watch eventfd"),
+         }
+     }
+ 
+@@ -462,6 +465,42 @@
+         }
+     }
+ 
++    /// desklab (Exp 4): make or wait on a host fence for the guest.
++    fn handle_fence(&mut self, payload: &[u8], resp_buf: &mut [u8]) -> usize {
++        if payload.len() < size_of::<FenceReq>() {
++            return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::EINVAL);
++        }
++        let req = read_struct::<FenceReq>(payload, 0);
++        let owner = self.current_handle;
++        let drm_fd = match self.handles.get_raw(owner as u64) {
++            Ok(fd) => fd,
++            Err(_) => return self.write_error_resp(resp_buf, Status::BadHandle, 0, 0),
++        };
++        match self.fences.serve(drm_fd, &req) {
++            Ok(early) => {
++                let resp = match early {
++                    Some(status) => FenceResp { flags: FENCE_SIGNALLED, status },
++                    None => FenceResp::default(),
++                };
++                let mut off = self.write_hdr(resp_buf, owner, 0);
++                off += write_struct(&mut resp_buf[off..], &resp);
++                off
++            }
++            Err(e) => {
++                log::warn!("fence op {} on ctx {} (owner {owner}): {e}", req.op, req.ctx_handle);
++                let errno = e.raw_os_error().unwrap_or(libc::EIO);
++                let mut off = self.write_hdr(resp_buf, owner, -errno);
++                off += write_struct(&mut resp_buf[off..], &FenceResp::default());
++                off
++            }
++        }
++    }
++
++    /// desklab (Exp 4): the fence table, for the thread that relays signals.
++    pub fn fence_watch(&self) -> std::sync::Arc<crate::fence::FenceWatch> {
++        self.fences.clone()
++    }
++
+     /// desklab (Exp 2 Step 2): the presenter's socket side, for the thread
+     /// that relays viewer messages to the guest.
+     pub fn present_link(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::present::ViewerLink>>> {
+@@ -702,6 +741,8 @@
+         if let Some(p) = &self.presenter {
+             log::info!("present: {:?}", p.stats());
+         }
++        log::info!("fences: {:?}", self.fences.stats());
++        self.fences.clear();
+         log::info!(
+             "NvidiaBackend::teardown: video memory {} MiB in use, peak {} MiB, {} allocation(s) refused, limit {}",
+             self.vram.in_use() >> 20,
+@@ -885,6 +926,8 @@
+                 MsgType::EventReady => "event_ready",
+                 MsgType::Present => "present",
+                 MsgType::PresentEvent => "present_event",
++                MsgType::Fence => "fence",
++                MsgType::FenceSignal => "fence_signal",
+             })
+             .or_insert(0) += 1;
+         // The handle travels in the header, not the payload -- every message
+@@ -901,9 +944,10 @@
+             MsgType::GetProcFiles => self.handle_get_files(FileTree::Proc, resp_buf),
+             MsgType::GetSysFiles => self.handle_get_files(FileTree::Sys, resp_buf),
+             MsgType::Present => self.handle_present(payload, resp_buf),
++            MsgType::Fence => self.handle_fence(payload, resp_buf),
+             // Host to guest only. A guest that sends one is confused about the
+             // direction of the queue, and saying so beats serving it.
+-            MsgType::EventReady | MsgType::PresentEvent => {
++            MsgType::EventReady | MsgType::PresentEvent | MsgType::FenceSignal => {
+                 log::warn!("{msg_type:?} arrived from the guest; that message only travels outward");
+                 self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::EINVAL)
+             }
+--- a/device/src/nvidia/ioctl.rs
++++ b/device/src/nvidia/ioctl.rs
+@@ -500,15 +500,26 @@
+         // holds the same numbers in nvgpu_gem_import_nvkms /
+         // nvgpu_gem_export_dmabuf. Both halves have to be changed together.
+         if ioc_type == b'd' as u32 {
+-            // (outer_size, ptr_offset, size_offset)
++            // (outer_size, ptr_offset, size_offset, offset of `int memFd` in
++            // the NVKMS block). The NVKMS blocks of the GEM ioctls begin with
++            // memFd; desklab's SEMSURF_FENCE_CTX_CREATE block names the RM
++            // client and semaphore surface by handle and carries no fd.
+             let nested = match escape {
+-                0x41 => Some((32usize, 8usize, 16usize)), // GEM_IMPORT_NVKMS_MEMORY
+-                0x49 => Some((24usize, 8usize, 16usize)), // GEM_EXPORT_NVKMS_MEMORY
+-                0x4d => Some((24usize, 8usize, 16usize)), // GEM_EXPORT_DMABUF_MEMORY
++                0x41 => Some((32usize, 8usize, 16usize, Some(0))), // GEM_IMPORT_NVKMS_MEMORY
++                0x49 => Some((24usize, 8usize, 16usize, Some(0))), // GEM_EXPORT_NVKMS_MEMORY
++                0x4d => Some((24usize, 8usize, 16usize, Some(0))), // GEM_EXPORT_DMABUF_MEMORY
++                0x54 => Some((32usize, 8usize, 16usize, None)),    // SEMSURF_FENCE_CTX_CREATE
+                 _ => None,
+             };
+             log::debug!("drm ioctl nr={escape:#04x} ({} bytes in)", param_in.len());
+-            if let Some((outer_size, ptr_offset, size_offset)) = nested {
++            // desklab (Exp 4): the fence ioctls that make or take a sync_file
++            // come as `MsgType::Fence`. Forwarded raw, FENCE_CREATE would
++            // leave a host descriptor in this process with nobody to close it.
++            if (0x55..=0x57).contains(&escape) || escape == 0x45 || escape == 0x46 {
++                log::warn!("drm ioctl nr={escape:#04x} forwarded raw; refused (fences travel as MsgType::Fence)");
++                return self.write_error_resp(resp_buf, Status::IoctlFailed, cookie, libc::EPERM);
++            }
++            if let Some((outer_size, ptr_offset, size_offset, fd_offset)) = nested {
+                 return self.dispatch_nested(
+                     cookie,
+                     host_fd,
+@@ -519,8 +530,7 @@
+                     ptr_offset,
+                     size_offset,
+                     deep_in,
+-                    // Both NVKMS blocks begin with `int memFd`.
+-                    Some(0),
++                    fd_offset,
+                 );
+             }
+         }
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -664,6 +664,36 @@
+     log::info!("present relay: stopped");
+ }
+ 
++/// desklab (Exp 4): tell the guest which host fences signalled, up to
++/// `FENCE_SIGNAL_MAX` per event-queue message.
++fn fence_relay(
++    fences: Arc<device::fence::FenceWatch>,
++    stop: Arc<std::sync::atomic::AtomicBool>,
++    vring: VringRwLock,
++    mem: GuestMemoryAtomic<GuestMemoryMmap>,
++) {
++    use protocol::messages::{FenceSignalEntry, FenceSignalMsg, FENCE_SIGNAL_MAX};
++    fences.run(&stop, |batch| {
++        let mut m = FenceSignalMsg {
++            hdr: MsgHeader::ok(MsgType::FenceSignal, 0),
++            count: batch.len().min(FENCE_SIGNAL_MAX) as u32,
++            ..Default::default()
++        };
++        for (e, &(id, status)) in m.e.iter_mut().zip(batch.iter()) {
++            *e = FenceSignalEntry { id, status };
++        }
++        // SAFETY: plain repr(C) integers; the wire form is its bytes.
++        let bytes = unsafe {
++            std::slice::from_raw_parts(&m as *const FenceSignalMsg as *const u8, size_of::<FenceSignalMsg>())
++        };
++        if !push_bytes_no_kick(&vring, &mem, bytes) {
++            return 0;
++        }
++        let _ = vring.signal_used_queue();
++        m.count as usize
++    });
++}
++
+ /// The queue the host posts events on. The guest posts empty buffers here and
+ /// the event pump fills them; nothing the guest sends on it is a request.
+ const EVENT_QUEUE: usize = 1;
+@@ -764,17 +794,27 @@
+                 }
+             };
+             let pump_wake = wake.clone();
+-            // desklab: the present relay shares the event queue and its life.
+-            let mut relay_stop = None;
++            // desklab: the present and fence relays share the event queue and
++            // its life.
++            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++            let relay_stop = Some(stop.clone());
+             if let Some(link) = self.nvidia.lock().expect("backend mutex").present_link() {
+-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                 let (s, v, m) = (stop.clone(), vring.clone(), mem.clone());
+-                match std::thread::Builder::new()
++                if let Err(e) = std::thread::Builder::new()
+                     .name("nvgpu-present".into())
+                     .spawn(move || present_relay(link, s, v, m))
+                 {
+-                    Ok(_) => relay_stop = Some(stop),
+-                    Err(e) => log::error!("present relay would not start: {e}"),
++                    log::error!("present relay would not start: {e}");
++                }
++            }
++            {
++                let fences = self.nvidia.lock().expect("backend mutex").fence_watch();
++                let (s, v, m) = (stop.clone(), vring.clone(), mem.clone());
++                if let Err(e) = std::thread::Builder::new()
++                    .name("nvgpu-fences".into())
++                    .spawn(move || fence_relay(fences, s, v, m))
++                {
++                    log::error!("fence relay would not start: {e}");
+                 }
+             }
+             std::thread::Builder::new()
+--- /dev/null
++++ b/device/src/fence.rs
+@@ -0,0 +1,351 @@
++//! desklab (Exp 4): host semaphore-surface fences for the guest.
++//!
++//! NVIDIA's userspace gives a fence away as a sync_file made by
++//! `SEMSURF_FENCE_CREATE` and waits on one with `SEMSURF_FENCE_WAIT`. The
++//! semaphore is host RM memory, and the host's nvidia-drm is what watches it,
++//! so the guest's fence has to follow a host fence. The guest asks for one
++//! (`MsgType::Fence`, CREATE, with an id it chose); this side makes it on the
++//! owner's render-node file, keeps the sync_file, and a watcher thread polls it
++//! and tells the guest when it signals (`MsgType::FenceSignal`).
++//!
++//! A WAIT on a fence still in the table passes its sync_file to the host, so
++//! the GPU waits on the GPU's fence. Anything else -- already signalled, or a
++//! fence the guest waited on itself -- uses a sync_file that is signalled from
++//! the start, so the host moves the semaphore on at once.
++//!
++//! Lifetimes are bounded by the host: a semaphore-surface fence times out by
++//! itself (at most 5 s, with an error status), and closing its context
++//! signals what is pending, so every entry here leaves the table.
++
++use std::collections::{HashMap, VecDeque};
++use std::io;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++
++use protocol::messages::{FenceReq, FENCE_OP_CREATE, FENCE_OP_WAIT};
++
++/// `DRM_IOWR(0x55, struct drm_nvidia_semsurf_fence_create_params)`.
++const NV_SEMSURF_FENCE_CREATE: libc::Ioctl = 0xC018_6455_u32 as libc::Ioctl;
++/// `DRM_IOW(0x56, struct drm_nvidia_semsurf_fence_wait_params)`.
++const NV_SEMSURF_FENCE_WAIT: libc::Ioctl = 0x4018_6456_u32 as libc::Ioctl;
++/// `DRM_IOWR(0xBF, struct drm_syncobj_create)`.
++const DRM_SYNCOBJ_CREATE: libc::Ioctl = 0xC008_64BF_u32 as libc::Ioctl;
++/// `DRM_IOWR(0xC0, struct drm_syncobj_destroy)`.
++const DRM_SYNCOBJ_DESTROY: libc::Ioctl = 0xC008_64C0_u32 as libc::Ioctl;
++/// `DRM_IOWR(0xC1, struct drm_syncobj_handle)`.
++const DRM_SYNCOBJ_HANDLE_TO_FD: libc::Ioctl = 0xC010_64C1_u32 as libc::Ioctl;
++/// `_IOWR('>', 4, struct sync_file_info)`.
++const SYNC_IOC_FILE_INFO: libc::Ioctl = 0xC038_3E04_u32 as libc::Ioctl;
++
++#[repr(C)]
++#[derive(Default)]
++struct SemsurfFenceCreate {
++    fence_context_handle: u32,
++    timeout_value_ms: u32,
++    wait_value: u64,
++    fd: i32,
++    pad: u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct SemsurfFenceWait {
++    fence_context_handle: u32,
++    fd: i32,
++    pre_wait_value: u64,
++    post_wait_value: u64,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct SyncobjCreate {
++    handle: u32,
++    flags: u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct SyncobjHandle {
++    handle: u32,
++    flags: u32,
++    fd: i32,
++    pad: u32,
++}
++
++#[repr(C)]
++struct SyncFileInfo {
++    name: [u8; 32],
++    status: i32,
++    flags: u32,
++    num_fences: u32,
++    pad: u32,
++    sync_fence_info: u64,
++}
++
++#[derive(Default, Debug, Clone, Copy)]
++pub struct FenceStats {
++    pub created: u64,
++    /// Signalled before the reply; never watched.
++    pub early: u64,
++    pub signalled: u64,
++    pub errors: u64,
++    /// WAITs on a fence the host still had.
++    pub waits_host: u64,
++    /// WAITs on the pre-signalled stub.
++    pub waits_stub: u64,
++    pub peak_pending: usize,
++}
++
++/// What the watcher thread and the request path share.
++pub struct FenceWatch {
++    inner: Mutex<Inner>,
++    /// Wakes the watcher when a fence is added.
++    wake: OwnedFd,
++}
++
++struct Inner {
++    /// Guest fence id → the host sync_file it follows.
++    pending: HashMap<u32, OwnedFd>,
++    /// A sync_file whose fence is signalled, for waits with nothing to wait on.
++    stub: Option<OwnedFd>,
++    stats: FenceStats,
++}
++
++/// The sync_file's status: 1 signalled, 0 active, < 0 signalled with an error.
++fn sync_file_status(fd: RawFd) -> i32 {
++    let mut info = SyncFileInfo {
++        name: [0; 32],
++        status: 0,
++        flags: 0,
++        num_fences: 0,
++        pad: 0,
++        sync_fence_info: 0,
++    };
++    // SAFETY: a plain struct the kernel fills; num_fences 0 asks for no array.
++    if unsafe { libc::ioctl(fd, SYNC_IOC_FILE_INFO, &mut info) } < 0 {
++        return -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
++    }
++    info.status
++}
++
++fn ioctl<T>(fd: RawFd, req: libc::Ioctl, arg: &mut T) -> io::Result<()> {
++    // SAFETY: `arg` is the repr(C) struct the request number names.
++    if unsafe { libc::ioctl(fd, req, arg as *mut T) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++/// A sync_file of the kernel's signalled stub fence, from a syncobj created
++/// signalled on `drm_fd`.
++fn signalled_sync_file(drm_fd: RawFd) -> io::Result<OwnedFd> {
++    let mut c = SyncobjCreate { handle: 0, flags: 1 /* DRM_SYNCOBJ_CREATE_SIGNALED */ };
++    ioctl(drm_fd, DRM_SYNCOBJ_CREATE, &mut c)?;
++    let mut h = SyncobjHandle {
++        handle: c.handle,
++        flags: 1, // DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE
++        fd: -1,
++        pad: 0,
++    };
++    let r = ioctl(drm_fd, DRM_SYNCOBJ_HANDLE_TO_FD, &mut h);
++    let mut d = SyncobjCreate { handle: c.handle, flags: 0 };
++    let _ = ioctl(drm_fd, DRM_SYNCOBJ_DESTROY, &mut d);
++    r?;
++    // SAFETY: the kernel just gave us this descriptor.
++    Ok(unsafe { OwnedFd::from_raw_fd(h.fd) })
++}
++
++impl FenceWatch {
++    pub fn new() -> io::Result<Arc<Self>> {
++        // SAFETY: plain syscall.
++        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
++        if wake < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Arc::new(Self {
++            inner: Mutex::new(Inner { pending: HashMap::new(), stub: None, stats: FenceStats::default() }),
++            // SAFETY: just created.
++            wake: unsafe { OwnedFd::from_raw_fd(wake) },
++        }))
++    }
++
++    pub fn stats(&self) -> FenceStats {
++        self.inner.lock().unwrap().stats
++    }
++
++    /// Serve one `MsgType::Fence` on the owner's host render-node file.
++    /// Ok(Some(status)) for a CREATE that found its fence signalled already.
++    pub fn serve(&self, drm_fd: RawFd, req: &FenceReq) -> io::Result<Option<i32>> {
++        match req.op {
++            FENCE_OP_CREATE => self.create(drm_fd, req),
++            FENCE_OP_WAIT => self.wait(drm_fd, req).map(|()| None),
++            _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
++        }
++    }
++
++    fn create(&self, drm_fd: RawFd, req: &FenceReq) -> io::Result<Option<i32>> {
++        if req.fence_id == 0 {
++            return Err(io::Error::from_raw_os_error(libc::EINVAL));
++        }
++        let mut p = SemsurfFenceCreate {
++            fence_context_handle: req.ctx_handle,
++            timeout_value_ms: req.timeout_ms,
++            wait_value: req.value,
++            fd: -1,
++            pad: 0,
++        };
++        ioctl(drm_fd, NV_SEMSURF_FENCE_CREATE, &mut p)?;
++        // SAFETY: the host driver just gave us this descriptor.
++        let fd = unsafe { OwnedFd::from_raw_fd(p.fd) };
++        let status = sync_file_status(fd.as_raw_fd());
++        let mut g = self.inner.lock().unwrap();
++        g.stats.created += 1;
++        if status != 0 {
++            g.stats.early += 1;
++            g.stats.signalled += 1;
++            if status < 0 {
++                g.stats.errors += 1;
++            }
++            return Ok(Some(status));
++        }
++        if let Some(old) = g.pending.insert(req.fence_id, fd) {
++            // The guest reused an id the host has not finished with; it can't,
++            // since it frees an id only when we say it signalled.
++            log::warn!("fence {} reused while pending (fd {})", req.fence_id, old.as_raw_fd());
++        }
++        g.stats.peak_pending = g.stats.peak_pending.max(g.pending.len());
++        drop(g);
++        let one = 1u64;
++        // SAFETY: an eventfd write of 8 bytes.
++        unsafe { libc::write(self.wake.as_raw_fd(), &one as *const u64 as *const _, 8) };
++        Ok(None)
++    }
++
++    fn wait(&self, drm_fd: RawFd, req: &FenceReq) -> io::Result<()> {
++        let mut g = self.inner.lock().unwrap();
++        // Held across the ioctl, so the watcher can't close the fd under it.
++        let fd = match req.fence_id {
++            0 => None,
++            id => g.pending.get(&id).map(|f| f.as_raw_fd()),
++        };
++        let fd = match fd {
++            Some(fd) => {
++                g.stats.waits_host += 1;
++                fd
++            }
++            None => {
++                g.stats.waits_stub += 1;
++                if g.stub.is_none() {
++                    g.stub = Some(signalled_sync_file(drm_fd)?);
++                }
++                g.stub.as_ref().unwrap().as_raw_fd()
++            }
++        };
++        let mut p = SemsurfFenceWait {
++            fence_context_handle: req.ctx_handle,
++            fd,
++            pre_wait_value: req.value,
++            post_wait_value: req.post_value,
++        };
++        ioctl(drm_fd, NV_SEMSURF_FENCE_WAIT, &mut p)
++    }
++
++    /// Drop every pending fence (device reset): the guest fails its own.
++    pub fn clear(&self) {
++        self.inner.lock().unwrap().pending.clear();
++    }
++
++    /// Poll the pending fences until `stop`; hand `(id, status)` of each one
++    /// that signals to `deliver`, which returns how many it took (the rest are
++    /// offered again, in order, a millisecond later).
++    pub fn run(&self, stop: &AtomicBool, mut deliver: impl FnMut(&[(u32, i32)]) -> usize) {
++        let mut out: VecDeque<(u32, i32)> = VecDeque::new();
++        let mut pfds: Vec<libc::pollfd> = Vec::new();
++        let mut ids: Vec<u32> = Vec::new();
++        let mut last_full_warn = std::time::Instant::now() - std::time::Duration::from_secs(10);
++        while !stop.load(Ordering::Relaxed) {
++            pfds.clear();
++            ids.clear();
++            pfds.push(libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
++            {
++                let g = self.inner.lock().unwrap();
++                for (&id, fd) in g.pending.iter() {
++                    pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
++                    ids.push(id);
++                }
++            }
++            // The stop flag has no fd; a full queue is retried every 1 ms.
++            let timeout = if out.is_empty() { 50 } else { 1 };
++            // SAFETY: a valid array of pollfd.
++            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
++            if n > 0 {
++                if pfds[0].revents != 0 {
++                    let mut v = 0u64;
++                    // SAFETY: an eventfd read of 8 bytes.
++                    unsafe { libc::read(self.wake.as_raw_fd(), &mut v as *mut u64 as *mut _, 8) };
++                }
++                let mut g = self.inner.lock().unwrap();
++                for (p, &id) in pfds[1..].iter().zip(ids.iter()) {
++                    if p.revents == 0 {
++                        continue;
++                    }
++                    if let Some(fd) = g.pending.remove(&id) {
++                        let status = match sync_file_status(fd.as_raw_fd()) {
++                            0 => -libc::EIO, // POLLERR without a signal: not ours to wait on
++                            s => s,
++                        };
++                        g.stats.signalled += 1;
++                        if status < 0 {
++                            g.stats.errors += 1;
++                        }
++                        out.push_back((id, status));
++                    }
++                }
++            }
++            while !out.is_empty() {
++                let batch: Vec<(u32, i32)> = out
++                    .iter()
++                    .take(protocol::messages::FENCE_SIGNAL_MAX)
++                    .copied()
++                    .collect();
++                let took = deliver(&batch);
++                if took == 0 {
++                    if last_full_warn.elapsed() >= std::time::Duration::from_secs(5) {
++                        log::warn!("fence relay: event_vq full, {} signal(s) waiting", out.len());
++                        last_full_warn = std::time::Instant::now();
++                    }
++                    break;
++                }
++                out.drain(..took);
++            }
++        }
++        log::info!("fence relay: stopped, {:?}", self.stats());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The stub a guest-side wait uses: a sync_file that is signalled from the
++    /// start. Needs a host render node with syncobjs; skipped without one.
++    #[test]
++    fn stub_sync_file_is_signalled() {
++        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/dri/renderD128") else {
++            eprintln!("no render node; skipped");
++            return;
++        };
++        let stub = signalled_sync_file(f.as_raw_fd()).expect("syncobj stub");
++        assert_eq!(sync_file_status(stub.as_raw_fd()), 1);
++    }
++
++    #[test]
++    fn unknown_op_and_zero_id_are_refused() {
++        let w = FenceWatch::new().unwrap();
++        let bad = FenceReq { op: 9, ..Default::default() };
++        assert_eq!(w.serve(-1, &bad).unwrap_err().raw_os_error(), Some(libc::EINVAL));
++        let zero = FenceReq { op: FENCE_OP_CREATE, fence_id: 0, ..Default::default() };
++        assert_eq!(w.serve(-1, &zero).unwrap_err().raw_os_error(), Some(libc::EINVAL));
++    }
++}

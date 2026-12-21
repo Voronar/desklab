@@ -1,0 +1,10 @@
+[package]
+name = "smithayprobe"
+version = "0.1.0"
+edition = "2021"
+description = "desklab Exp 4: run cosmic-comp's EGL/GBM device setup (smithay) on a DRM node and print the full error"
+
+[dependencies]
+# The revision cosmic-comp pins (its Cargo.toml [patch]), so this fails where it fails.
+smithay = { git = "https://github.com/smithay/smithay.git", rev = "f978275", default-features = false, features = ["backend_egl", "backend_gbm", "backend_drm", "renderer_gl", "renderer_glow"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

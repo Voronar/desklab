@@ -1,0 +1,764 @@
+desklab Exp 2: NVGPU_PRESENT, export guest-presented buffers to a host viewer
+
+Guest: DRM_IOCTL_NVGPU_PRESENT on the render node resolves a GEM proxy and
+sends MsgType::Present (9) on the owner's handle. Backend (--present-socket):
+PRIME_HANDLE_TO_FD on the owner's host drm_file, dma-buf to the viewer over
+desklab's dlp protocol (SCM_RIGHTS), cached per (owner, host handle) and
+dropped on GEM_CLOSE / file close. Applies after 0001 and 0002.
+
+diff --git a/device/bin/vhost-user-nvgpu.rs b/device/bin/vhost-user-nvgpu.rs
+index 52e28da..26eaf05 100644
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -73,6 +73,11 @@ struct Args {
+     /// one refuses to start a guest on a backend that is not enforcing it.
+     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+     vram_limit_mib: Option<u64>,
++
++    /// desklab (Exp 2): listen here (SOCK_SEQPACKET) for a host viewer, and
++    /// hand it the guest's presented buffers as dma-bufs. Off when omitted.
++    #[arg(long)]
++    present_socket: Option<PathBuf>,
+ }
+ 
+ /// Places device memory through the vhost-user backend request channel.
+@@ -869,6 +874,12 @@ fn main() -> anyhow::Result<()> {
+     // starts one. Everything the backend needs afterwards -- the GPU nodes,
+     // the driver's own trees, and the directory its socket is bound in -- is
+     // named here, because a ruleset cannot be added to once it is in force.
++    // Bound before the sandbox, so it needs no rule of its own.
++    let presenter = match &args.present_socket {
++        Some(p) => Some(device::present::Presenter::listen(p)
++            .map_err(|e| anyhow::anyhow!("present socket {}: {e}", p.display()))?),
++        None => None,
++    };
+     let socket_dir = Path::new(&args.socket)
+         .parent()
+         .filter(|p| !p.as_os_str().is_empty())
+@@ -907,6 +918,10 @@ fn main() -> anyhow::Result<()> {
+         args.caps,
+         args.vram_limit_mib,
+     )?));
++    if let Some(p) = presenter {
++        log::info!("present: listening for a viewer on {}", args.present_socket.as_ref().unwrap().display());
++        backend.write().expect("backend lock").nvidia.lock().expect("nvidia lock").set_presenter(p);
++    }
+     // vhost_user_backend::Error does not implement std::error::Error, so it
+     // cannot ride `?` on its own.
+     let mut daemon = VhostUserDaemon::new(
+diff --git a/device/src/lib.rs b/device/src/lib.rs
+index 5a59f62..412f99e 100644
+--- a/device/src/lib.rs
++++ b/device/src/lib.rs
+@@ -15,6 +15,7 @@ pub mod host;
+ pub mod mmap;
+ pub mod nvidia;
+ pub mod posture;
++pub mod present;
+ pub mod replay;
+ pub mod sandbox;
+ pub mod shm;
+diff --git a/device/src/nvidia/ioctl.rs b/device/src/nvidia/ioctl.rs
+index 6bc9b48..001bdbc 100644
+--- a/device/src/nvidia/ioctl.rs
++++ b/device/src/nvidia/ioctl.rs
+@@ -375,6 +375,12 @@ impl NvidiaBackend {
+         let escape = (request & 0xFF) as u32;
+         let ioc_type = ((request >> 8) & 0xFF) as u32;
+ 
++        // desklab: a GEM_CLOSE ends any export made of that handle.
++        if ioc_type == b'd' as u32 && escape == 0x09 && param_in.len() >= 4 {
++            let h = u32::from_le_bytes(param_in[0..4].try_into().unwrap());
++            self.present_forget(self.current_handle, Some(h));
++        }
++
+         // Counted before anything decides whether to serve it, so a refusal
+         // still shows up as something the workload asked for.
+         let on_uvm = self.handle_kinds.get(&(self.current_handle as u64)) == Some(&DeviceKind::Uvm);
+diff --git a/device/src/nvidia/mod.rs b/device/src/nvidia/mod.rs
+index 2d5d405..7320dd0 100644
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -331,6 +331,8 @@ pub struct NvidiaBackend {
+     next_mapping_id: u32,
+     /// Where forwarded ioctls go. The host driver, except under test.
+     host: Box<dyn HostDriver>,
++    /// desklab (Exp 2): where presented guest buffers go; None refuses Present.
++    presenter: Option<crate::present::Presenter>,
+     /// Video memory charged to this guest, against its limit. See
+     /// `crate::vram`. `Vram::new(None)` is no limit, which is what a VMM that
+     /// never sets one gets.
+@@ -420,6 +422,7 @@ impl NvidiaBackend {
+             driver: None,
+             abi: None,
+             host: Box::new(RealHost),
++            presenter: None,
+         }
+     }
+ 
+@@ -428,6 +431,45 @@ impl NvidiaBackend {
+         self.host = host;
+     }
+ 
++    /// desklab (Exp 2): serve `MsgType::Present` through `p`.
++    pub fn set_presenter(&mut self, p: crate::present::Presenter) {
++        self.presenter = Some(p);
++    }
++
++    fn handle_present(&mut self, payload: &[u8], resp_buf: &mut [u8]) -> usize {
++        if payload.len() < size_of::<PresentReq>() {
++            return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::EINVAL);
++        }
++        let req = read_struct::<PresentReq>(payload, 0);
++        let owner = self.current_handle;
++        let drm_fd = match self.handles.get_raw(owner as u64) {
++            Ok(fd) => fd,
++            Err(_) => return self.write_error_resp(resp_buf, Status::BadHandle, 0, 0),
++        };
++        let Some(p) = self.presenter.as_mut() else {
++            log::warn!("Present from the guest, but this backend has no --present-socket");
++            return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::ENODEV);
++        };
++        match p.present(drm_fd, owner, &req) {
++            Ok((buffer_id, exported)) => {
++                let mut off = self.write_hdr(resp_buf, owner, 0);
++                off += write_struct(&mut resp_buf[off..], &PresentResp { buffer_id, flags: exported as u32 });
++                off
++            }
++            Err(e) => self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, e.raw_os_error().unwrap_or(libc::EIO)),
++        }
++    }
++
++    /// desklab: a host GEM handle the guest closed, or a whole file.
++    pub(super) fn present_forget(&mut self, owner: u32, host_handle: Option<u32>) {
++        if let Some(p) = self.presenter.as_mut() {
++            match host_handle {
++                Some(h) => p.forget(owner, h),
++                None => p.forget_owner(owner),
++            }
++        }
++    }
++
+     /// Create a backend with the default unified 1 GiB shared window.
+     pub fn with_default_zones() -> Self {
+         Self::with_shm(ShmAllocator::with_default_zones())
+@@ -639,6 +681,9 @@ impl NvidiaBackend {
+     // ------------------------------------------------------------------
+ 
+     pub fn teardown(&mut self) {
++        if let Some(p) = &self.presenter {
++            log::info!("present: {:?}", p.stats);
++        }
+         log::info!(
+             "NvidiaBackend::teardown: video memory {} MiB in use, peak {} MiB, {} allocation(s) refused, limit {}",
+             self.vram.in_use() >> 20,
+@@ -817,6 +862,7 @@ impl NvidiaBackend {
+                 MsgType::GetProcFiles => "get_proc_files",
+                 MsgType::GetSysFiles => "get_sys_files",
+                 MsgType::EventReady => "event_ready",
++                MsgType::Present => "present",
+             })
+             .or_insert(0) += 1;
+         // The handle travels in the header, not the payload -- every message
+@@ -832,6 +878,7 @@ impl NvidiaBackend {
+             MsgType::Munmap => self.handle_munmap(payload, resp_buf),
+             MsgType::GetProcFiles => self.handle_get_files(FileTree::Proc, resp_buf),
+             MsgType::GetSysFiles => self.handle_get_files(FileTree::Sys, resp_buf),
++            MsgType::Present => self.handle_present(payload, resp_buf),
+             // Host to guest only. A guest that sends one is confused about the
+             // direction of the queue, and saying so beats serving it.
+             MsgType::EventReady => {
+diff --git a/device/src/nvidia/open.rs b/device/src/nvidia/open.rs
+index a7f9709..3f57ab4 100644
+--- a/device/src/nvidia/open.rs
++++ b/device/src/nvidia/open.rs
+@@ -86,6 +86,7 @@ impl NvidiaBackend {
+     ) -> usize {
+         let _ = payload;
+         let handle = self.current_handle as u64;
++        self.present_forget(self.current_handle, None);
+ 
+         // Closing a device fd releases whatever it was mapping. For some
+         // clients this is the only release there is -- a CUDA run maps 29
+diff --git a/device/src/present.rs b/device/src/present.rs
+new file mode 100644
+index 0000000..5aef069
+--- /dev/null
++++ b/device/src/present.rs
+@@ -0,0 +1,328 @@
++//! desklab (Exp 2): show guest frames in a host window without copying them.
++//!
++//! The guest names one of its GEM proxies (`MsgType::Present`). Behind it is
++//! a GEM object in the owner's host drm_file, which this process holds, so
++//! `DRM_IOCTL_PRIME_HANDLE_TO_FD` on that file gives a real host dma-buf. It
++//! goes to a host viewer over the dlp protocol (desklab
++//! `tools/present/dlp.h`): SOCK_SEQPACKET, IMPORT with the fd as SCM_RIGHTS
++//! the first time a buffer is shown, then PRESENT by buffer id.
++//!
++//! The backend listens and the viewer connects, so the sandbox gains nothing:
++//! the socket is bound before it is entered. A frame presented while no
++//! viewer is connected is exported and counted, and still succeeds: the
++//! guest's frame loop must not depend on whether anyone is watching.
++
++use std::collections::HashMap;
++use std::io;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::path::Path;
++
++use protocol::messages::{PresentPlane, PresentReq, PRESENT_MAX_PLANES};
++
++// dlp message types (tools/present/dlp.h)
++const DLP_HELLO: u32 = 1;
++const DLP_IMPORT: u32 = 0x81;
++const DLP_PRESENT: u32 = 0x82;
++const DLP_DESTROY: u32 = 0x83;
++
++/// `struct drm_prime_handle`, and `_IOWR('d', 0x2d, ...)`.
++#[repr(C)]
++struct DrmPrimeHandle {
++    handle: u32,
++    flags: u32,
++    fd: i32,
++}
++const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::Ioctl = 0xC00C_642D_u32 as libc::Ioctl;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++struct Desc {
++    fourcc: u32,
++    width: u32,
++    height: u32,
++    n_planes: u32,
++    modifier: u64,
++    planes: [PresentPlane; PRESENT_MAX_PLANES],
++}
++
++struct Exported {
++    id: u32,
++    fd: OwnedFd,
++    desc: Desc,
++    /// IMPORT sent to the current viewer.
++    sent: bool,
++}
++
++#[derive(Default, Debug, Clone, Copy)]
++pub struct PresentStats {
++    pub presents: u64,
++    pub exports: u64,
++    pub sent: u64,
++    pub no_viewer: u64,
++    pub viewer_busy: u64,
++}
++
++pub struct Presenter {
++    listener: OwnedFd,
++    viewer: Option<OwnedFd>,
++    /// Keyed by (owner's backend handle, host GEM handle).
++    buffers: HashMap<(u32, u32), Exported>,
++    next_id: u32,
++    pub stats: PresentStats,
++}
++
++fn now_ns() -> u64 {
++    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
++    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
++    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
++}
++
++fn put32(v: &mut Vec<u8>, x: u32) {
++    v.extend_from_slice(&x.to_le_bytes());
++}
++fn put64(v: &mut Vec<u8>, x: u64) {
++    v.extend_from_slice(&x.to_le_bytes());
++}
++fn finish(mut v: Vec<u8>) -> Vec<u8> {
++    let n = v.len() as u32;
++    v[4..8].copy_from_slice(&n.to_le_bytes());
++    v
++}
++fn msg(ty: u32) -> Vec<u8> {
++    let mut v = Vec::with_capacity(80);
++    put32(&mut v, ty);
++    put32(&mut v, 0);
++    v
++}
++
++impl Presenter {
++    /// Bind and listen on `path` (SOCK_SEQPACKET). Call before the sandbox.
++    pub fn listen(path: &Path) -> io::Result<Self> {
++        let _ = std::fs::remove_file(path);
++        let fd = unsafe {
++            libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0)
++        };
++        if fd < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let listener = unsafe { OwnedFd::from_raw_fd(fd) };
++        let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
++        sa.sun_family = libc::AF_UNIX as _;
++        let b = path.as_os_str().as_encoded_bytes();
++        if b.len() >= sa.sun_path.len() {
++            return Err(io::Error::other("present socket path too long"));
++        }
++        for (i, &c) in b.iter().enumerate() {
++            sa.sun_path[i] = c as _;
++        }
++        let r = unsafe {
++            libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_un>() as u32)
++        };
++        if r < 0 || unsafe { libc::listen(fd, 1) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Self { listener, viewer: None, buffers: HashMap::new(), next_id: 0, stats: PresentStats::default() })
++    }
++
++    /// Take a waiting viewer, and drain what the current one has sent. A new
++    /// viewer gets every live buffer again before its first PRESENT.
++    fn service(&mut self) {
++        if self.viewer.is_none() {
++            let fd = unsafe {
++                libc::accept4(self.listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(),
++                              libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
++            };
++            if fd >= 0 {
++                log::info!("present: viewer connected");
++                self.viewer = Some(unsafe { OwnedFd::from_raw_fd(fd) });
++                for b in self.buffers.values_mut() {
++                    b.sent = false;
++                }
++            }
++        }
++        // Step 1 reads nothing from the viewer but its hang-up. HELLO's
++        // modifier list, FRAME_DONE and RELEASE become guest events in Step 2.
++        let mut gone = false;
++        if let Some(v) = &self.viewer {
++            let mut buf = [0u8; 8192];
++            loop {
++                let n = unsafe { libc::recv(v.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len(), libc::MSG_DONTWAIT) };
++                if n == 0 {
++                    gone = true;
++                    break;
++                }
++                if n < 0 {
++                    let e = io::Error::last_os_error();
++                    if e.kind() != io::ErrorKind::WouldBlock {
++                        gone = true;
++                    }
++                    break;
++                }
++                if n >= 8 && u32::from_le_bytes(buf[0..4].try_into().unwrap()) == DLP_HELLO {
++                    log::info!("present: viewer HELLO, {} format/modifier pairs",
++                               if n >= 16 { u32::from_le_bytes(buf[12..16].try_into().unwrap()) } else { 0 });
++                }
++            }
++        }
++        if gone {
++            log::info!("present: viewer went away");
++            self.viewer = None;
++        }
++    }
++
++    /// Send one packet to the viewer, with fds. False if it could not take it.
++    fn send(&mut self, data: &[u8], fds: &[RawFd]) -> bool {
++        let Some(v) = &self.viewer else { return false };
++        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
++        let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
++        m.msg_iov = &mut iov;
++        m.msg_iovlen = 1;
++        let space = unsafe { libc::CMSG_SPACE((fds.len() * std::mem::size_of::<RawFd>()) as u32) } as usize;
++        let mut cbuf = vec![0u8; space];
++        if !fds.is_empty() {
++            m.msg_control = cbuf.as_mut_ptr() as *mut _;
++            m.msg_controllen = space as _;
++            unsafe {
++                let c = libc::CMSG_FIRSTHDR(&m);
++                (*c).cmsg_level = libc::SOL_SOCKET;
++                (*c).cmsg_type = libc::SCM_RIGHTS;
++                (*c).cmsg_len = libc::CMSG_LEN((fds.len() * std::mem::size_of::<RawFd>()) as u32) as _;
++                std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c) as *mut RawFd, fds.len());
++            }
++        }
++        let n = unsafe { libc::sendmsg(v.as_raw_fd(), &m, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
++        if n == data.len() as isize {
++            return true;
++        }
++        let e = io::Error::last_os_error();
++        if e.kind() == io::ErrorKind::WouldBlock {
++            self.stats.viewer_busy += 1;
++        } else {
++            log::info!("present: viewer send failed ({e}); dropping it");
++            self.viewer = None;
++        }
++        false
++    }
++
++    fn import_msg(id: u32, d: &Desc) -> Vec<u8> {
++        let mut v = msg(DLP_IMPORT);
++        put32(&mut v, id);
++        put32(&mut v, d.fourcc);
++        put32(&mut v, d.width);
++        put32(&mut v, d.height);
++        put32(&mut v, d.n_planes);
++        put32(&mut v, 0);
++        put64(&mut v, d.modifier);
++        for p in &d.planes {
++            put32(&mut v, p.offset);
++            put32(&mut v, p.stride);
++        }
++        finish(v)
++    }
++
++    /// Serve one Present. `drm_fd` is the owner's host render-node file.
++    /// Returns the buffer id and whether this call exported it.
++    pub fn present(&mut self, drm_fd: RawFd, owner: u32, req: &PresentReq) -> io::Result<(u32, bool)> {
++        let t_recv = now_ns();
++        self.stats.presents += 1;
++        let n_planes = req.n_planes as usize;
++        if n_planes == 0 || n_planes > PRESENT_MAX_PLANES {
++            return Err(io::Error::from_raw_os_error(libc::EINVAL));
++        }
++        let desc = Desc {
++            fourcc: req.fourcc,
++            width: req.width,
++            height: req.height,
++            n_planes: req.n_planes,
++            modifier: req.modifier,
++            planes: req.planes,
++        };
++        self.service();
++
++        let key = (owner, req.host_handle);
++        // A handle number can come back for a new object, and a guest may
++        // present the same object with a different layout: either way, the
++        // old export is not this buffer any more.
++        if self.buffers.get(&key).is_some_and(|b| b.desc != desc) {
++            self.forget(owner, req.host_handle);
++        }
++        let mut exported = false;
++        if !self.buffers.contains_key(&key) {
++            let mut p = DrmPrimeHandle { handle: req.host_handle, flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32, fd: -1 };
++            if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut p) } < 0 {
++                let e = io::Error::last_os_error();
++                log::warn!("present: PRIME_HANDLE_TO_FD of host handle {} on owner {owner} failed: {e}", req.host_handle);
++                return Err(e);
++            }
++            let fd = unsafe { OwnedFd::from_raw_fd(p.fd) };
++            let id = self.next_id;
++            self.next_id += 1;
++            let size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
++            log::info!(
++                "present: exported owner {owner} host handle {} as buffer {id}: {}x{} fourcc {:#010x} modifier {:#018x} \
++                 offset {} stride {}, dma-buf {size} bytes",
++                req.host_handle, req.width, req.height, req.fourcc, req.modifier,
++                req.planes[0].offset, req.planes[0].stride
++            );
++            self.buffers.insert(key, Exported { id, fd, desc, sent: false });
++            self.stats.exports += 1;
++            exported = true;
++        }
++
++        if self.viewer.is_none() {
++            self.stats.no_viewer += 1;
++            let b = &self.buffers[&key];
++            return Ok((b.id, exported));
++        }
++        let (id, need_import) = {
++            let b = &self.buffers[&key];
++            (b.id, !b.sent)
++        };
++        if need_import {
++            let (data, fd) = {
++                let b = &self.buffers[&key];
++                (Self::import_msg(b.id, &b.desc), b.fd.as_raw_fd())
++            };
++            // One dma-buf serves every plane of these single-object buffers.
++            let fds = vec![fd; n_planes];
++            if !self.send(&data, &fds) {
++                return Ok((id, exported));
++            }
++            if let Some(b) = self.buffers.get_mut(&key) {
++                b.sent = true;
++            }
++        }
++        // Host times: the guest's clock is not this one, so the viewer's
++        // latencies are measured from when the backend received the frame.
++        let mut v = msg(DLP_PRESENT);
++        put32(&mut v, id);
++        put32(&mut v, 0);
++        put64(&mut v, req.seq);
++        put64(&mut v, t_recv);
++        put64(&mut v, t_recv);
++        if self.send(&finish(v), &[]) {
++            self.stats.sent += 1;
++        }
++        Ok((id, exported))
++    }
++
++    /// The guest closed a host GEM handle: drop its export and tell the viewer.
++    pub fn forget(&mut self, owner: u32, host_handle: u32) {
++        if let Some(b) = self.buffers.remove(&(owner, host_handle)) {
++            log::debug!("present: buffer {} (owner {owner}, host handle {host_handle}) closed", b.id);
++            if b.sent {
++                let mut v = msg(DLP_DESTROY);
++                put32(&mut v, b.id);
++                put32(&mut v, 0);
++                self.send(&finish(v), &[]);
++            }
++        }
++    }
++
++    /// The guest closed a whole host file: every export made through it goes.
++    pub fn forget_owner(&mut self, owner: u32) {
++        let keys: Vec<_> = self.buffers.keys().filter(|k| k.0 == owner).copied().collect();
++        for (o, h) in keys {
++            self.forget(o, h);
++        }
++    }
++}
+diff --git a/driver/virtio_gpu_nv.c b/driver/virtio_gpu_nv.c
+index ee738cf..5a7bb2f 100644
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -81,6 +81,8 @@ extern struct kset *module_kset;
+ #define NVGPU_MSG_GET_SYS_FILES 7
+ /* Host → guest, on the event queue: this handle's descriptor is readable. */
+ #define NVGPU_MSG_EVENT_READY 8
++/* desklab: guest -> host, show a GEM object's host buffer (Exp 2). */
++#define NVGPU_MSG_PRESENT 9
+ 
+ /* "NVAL": opens the allocation-size section of a GET_SYS_FILES response. */
+ #define NVGPU_ALLOC_SIZE_MAGIC 0x4e56414cu
+@@ -152,6 +154,59 @@ struct nvgpu_msg_hdr {
+   __le32 padding;
+ } __packed;
+ 
++/*
++ * desklab present (Exp 2): the guest names one of its GEM proxies and how to
++ * read it; the backend exports the host object as a dma-buf and hands it to a
++ * host viewer. No pixels cross. protocol/src/messages.rs mirrors these.
++ */
++#define NVGPU_PRESENT_MAX_PLANES 4
++
++struct nvgpu_present_req {
++  struct nvgpu_msg_hdr hdr; /* handle: the owner's backend handle */
++  __le32 host_handle;       /* GEM handle in the owner's host drm_file */
++  __le32 fourcc;
++  __le32 width;
++  __le32 height;
++  __le32 n_planes;
++  __le32 flags;
++  __le64 modifier;
++  struct {
++    __le32 offset;
++    __le32 stride;
++  } planes[NVGPU_PRESENT_MAX_PLANES];
++  __le64 seq;
++  __le64 t_submit_ns; /* guest CLOCK_MONOTONIC */
++  __le64 t_ready_ns;
++} __packed;
++
++struct nvgpu_present_resp {
++  struct nvgpu_msg_hdr hdr;
++  __le32 buffer_id; /* the backend's id for this host object */
++  __le32 flags;     /* bit 0: exported for the first time */
++} __packed;
++
++/* The render-node ioctl userspace calls; tools/present/nvgpu_present.h mirrors it. */
++struct drm_nvgpu_present {
++  __u32 handle; /* guest GEM handle, e.g. from PRIME_FD_TO_HANDLE */
++  __u32 fourcc;
++  __u32 width;
++  __u32 height;
++  __u32 n_planes;
++  __u32 flags;
++  __u64 modifier;
++  struct {
++    __u32 offset;
++    __u32 stride;
++  } planes[NVGPU_PRESENT_MAX_PLANES];
++  __u64 seq;
++  __u64 t_submit_ns;
++  __u64 t_ready_ns;
++  __u32 buffer_id; /* out */
++  __u32 out_flags; /* out */
++};
++/* Driver range, clear of nvidia-drm's own numbers (0x40..0x5f). */
++#define DRM_IOCTL_NVGPU_PRESENT _IOWR(DRM_IOCTL_BASE, 0x70, struct drm_nvgpu_present)
++
+ struct nvgpu_open_req {
+   struct nvgpu_msg_hdr hdr;
+   __le32 device_type;
+@@ -4560,6 +4615,67 @@ static void nvgpu_drm_postclose(struct drm_device *drm, struct drm_file *file) {
+  *   type 'F'                              NVIDIA RM, proxied to the host like
+  *                                         on any other node.
+  */
++/*
++ * desklab present: resolve the guest handle to the host object behind the
++ * proxy and ask the backend to show it. The request goes on the *owner's*
++ * handle, like every other op on a proxy: a compositor presenting a client's
++ * buffer still names the file that created it on the host.
++ */
++static long nvgpu_present_ioctl(struct nvgpu_fd *nfd, struct drm_file *file,
++                                unsigned long arg) {
++  struct drm_nvgpu_present p;
++  struct nvgpu_present_req *req;
++  struct nvgpu_present_resp *resp;
++  u32 host_handle, owner_handle;
++  long ret;
++  int i;
++
++  if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
++    return -EFAULT;
++  if (p.n_planes == 0 || p.n_planes > NVGPU_PRESENT_MAX_PLANES)
++    return -EINVAL;
++  ret = nvgpu_gem_to_host(file, p.handle, &host_handle, &owner_handle);
++  if (ret)
++    return ret;
++
++  req = kzalloc(sizeof(*req), GFP_KERNEL);
++  resp = kzalloc(sizeof(*resp), GFP_KERNEL);
++  if (!req || !resp) {
++    ret = -ENOMEM;
++    goto out;
++  }
++  req->hdr.msg_type = cpu_to_le32(NVGPU_MSG_PRESENT);
++  req->hdr.handle = cpu_to_le32(owner_handle);
++  req->host_handle = cpu_to_le32(host_handle);
++  req->fourcc = cpu_to_le32(p.fourcc);
++  req->width = cpu_to_le32(p.width);
++  req->height = cpu_to_le32(p.height);
++  req->n_planes = cpu_to_le32(p.n_planes);
++  req->flags = cpu_to_le32(p.flags);
++  req->modifier = cpu_to_le64(p.modifier);
++  for (i = 0; i < NVGPU_PRESENT_MAX_PLANES; i++) {
++    req->planes[i].offset = cpu_to_le32(p.planes[i].offset);
++    req->planes[i].stride = cpu_to_le32(p.planes[i].stride);
++  }
++  req->seq = cpu_to_le64(p.seq);
++  req->t_submit_ns = cpu_to_le64(p.t_submit_ns);
++  req->t_ready_ns = cpu_to_le64(p.t_ready_ns);
++
++  ret = nvgpu_send_recv(nfd->dev, req, sizeof(*req), resp, sizeof(*resp));
++  if (ret < 0)
++    goto out;
++  ret = (s32)le32_to_cpu((__le32)resp->hdr.status);
++  if (ret < 0)
++    goto out;
++  p.buffer_id = le32_to_cpu(resp->buffer_id);
++  p.out_flags = le32_to_cpu(resp->flags);
++  ret = copy_to_user((void __user *)arg, &p, sizeof(p)) ? -EFAULT : 0;
++out:
++  kfree(req);
++  kfree(resp);
++  return ret;
++}
++
+ static long nvgpu_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
+                                      unsigned long arg) {
+   struct drm_file *file = filp->private_data;
+@@ -4570,6 +4686,9 @@ static long nvgpu_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
+     return -ENODEV;
+   nfd = file->driver_priv;
+ 
++  if (cmd == DRM_IOCTL_NVGPU_PRESENT)
++    return nvgpu_present_ioctl(nfd, file, arg);
++
+   if (_IOC_TYPE(cmd) == DRM_IOCTL_BASE) {
+     if (nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END) {
+       struct nvgpu_dri_dev *dri = file->minor->dev->dev_private;
+diff --git a/protocol/src/messages.rs b/protocol/src/messages.rs
+index 79bc45c..94fde16 100644
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -67,6 +67,11 @@ pub enum MsgType {
+     ///
+     /// No payload. The handle in the header is the whole message.
+     EventReady = 8,
++    /// Guest → host (desklab, Exp 2): show the host buffer behind one of the
++    /// guest's GEM proxies. `MsgHeader::handle` is the owner's handle, the
++    /// payload a `PresentReq`; the reply carries a `PresentResp`. No pixels
++    /// cross: the backend exports the host object as a dma-buf for a viewer.
++    Present = 9,
+ }
+ 
+ impl MsgType {
+@@ -81,6 +86,7 @@ impl MsgType {
+             6 => Self::GetProcFiles,
+             7 => Self::GetSysFiles,
+             8 => Self::EventReady,
++            9 => Self::Present,
+             _ => return None,
+         })
+     }
+@@ -295,6 +301,50 @@ pub struct MunmapReq {
+     pub padding: u32,
+ }
+ 
++// ---------------------------------------------------------------------------
++// PRESENT (desklab, Exp 2)
++// ---------------------------------------------------------------------------
++
++pub const PRESENT_MAX_PLANES: usize = 4;
++
++/// One plane of a presented buffer, as the guest's allocator laid it out.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct PresentPlane {
++    pub offset: u32,
++    pub stride: u32,
++}
++
++/// Request payload for `MsgType::Present`, following a `MsgHeader`. Mirrors
++/// `struct nvgpu_present_req` in the driver.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct PresentReq {
++    /// GEM handle in the owner's host drm_file.
++    pub host_handle: u32,
++    pub fourcc: u32,
++    pub width: u32,
++    pub height: u32,
++    pub n_planes: u32,
++    pub flags: u32,
++    pub modifier: u64,
++    pub planes: [PresentPlane; PRESENT_MAX_PLANES],
++    pub seq: u64,
++    /// Guest CLOCK_MONOTONIC; not comparable with host times.
++    pub t_submit_ns: u64,
++    pub t_ready_ns: u64,
++}
++
++/// Response payload for `MsgType::Present`, following a `MsgHeader`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct PresentResp {
++    /// The backend's id for this host object, stable while it lives.
++    pub buffer_id: u32,
++    /// Bit 0: exported for the first time by this request.
++    pub flags: u32,
++}
++
+ // ---------------------------------------------------------------------------
+ // GET_PROC_FILES / GET_SYS_FILES
+ // ---------------------------------------------------------------------------
+@@ -329,6 +379,8 @@ const _: () = {
+     assert!(size_of::<MmapResp>() == 24);
+     assert!(size_of::<MunmapReq>() == 8);
+     assert!(size_of::<FileEntry>() == 8);
++    assert!(size_of::<PresentReq>() == 88);
++    assert!(size_of::<PresentResp>() == 8);
+ };
+ 
+ #[cfg(test)]
+@@ -386,10 +438,11 @@ mod tests {
+             MsgType::GetProcFiles,
+             MsgType::GetSysFiles,
+             MsgType::EventReady,
++            MsgType::Present,
+         ] {
+             assert_eq!(MsgType::from_u32(t as u32), Some(t));
+         }
+         assert_eq!(MsgType::from_u32(0), None);
+-        assert_eq!(MsgType::from_u32(9), None);
++        assert_eq!(MsgType::from_u32(10), None);
+     }
+ }
