@@ -8,6 +8,7 @@ pub const HELLO: u32 = 1;
 pub const FRAME_DONE: u32 = 2;
 pub const RELEASE: u32 = 3;
 pub const PRESENTED: u32 = 4;
+pub const OUTPUT: u32 = 5;
 pub const IMPORT: u32 = 0x81;
 pub const PRESENT: u32 = 0x82;
 pub const DESTROY: u32 = 0x83;
@@ -65,6 +66,10 @@ pub fn release(buffer_id: u32) -> Vec<u8> {
 
 pub fn presented(seq: u64, t_ns: u64, refresh_ns: u32, flags: u32) -> Vec<u8> {
     W::new(PRESENTED).u64(seq).u64(t_ns).u32(refresh_ns).u32(flags).done()
+}
+
+pub fn output(refresh_ns: u32) -> Vec<u8> {
+    W::new(OUTPUT).u32(refresh_ns).u32(0).done()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -160,10 +165,11 @@ mod tests {
 
     #[test]
     fn layouts_match_dlp_h() {
-        // sizeof in dlp.h: hello 16 + 16n, frame_done 16, release 16, presented 32
+        // sizeof in dlp.h: hello 16 + 16n, frame_done 16, release 16, presented 32, output 16
         assert_eq!(hello(&[(1, 2)]).len(), 32);
         assert_eq!(frame_done(0).len(), 16);
         assert_eq!(release(0).len(), 16);
         assert_eq!(presented(0, 0, 0, 0).len(), 32);
+        assert_eq!(output(0).len(), 16);
     }
 }

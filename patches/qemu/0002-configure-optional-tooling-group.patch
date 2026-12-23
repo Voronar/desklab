@@ -1,0 +1,17 @@
+desklab: do not fail when the optional python tooling group cannot be installed
+
+It only serves QEMU's own test suite; pip may be unable to run here (sandbox).
+
+diff --git a/configure b/configure
+index 745899b..31d93f6 100755
+--- a/configure
++++ b/configure
+@@ -987,7 +987,7 @@ fi
+ 
+ $mkvenv ensuregroup $mkvenv_online_flag \
+         --dir "${source_path}/python/wheels" \
+-        ${source_path}/pythondeps.toml tooling || exit 1
++        ${source_path}/pythondeps.toml tooling || echo "desklab: tooling group unavailable (pip blocked by sandbox), skipped"
+ 
+ # Conditionally ensure Sphinx is installed.
+ 

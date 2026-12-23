@@ -357,13 +357,17 @@ int main(int argc, char **argv) {
 			uint32_t crc = check(&bufs[m.p.buffer_id]);
 			printf("dlp-check: seq %llu buffer %u crc 0x%08x\n", (unsigned long long)m.p.seq, m.p.buffer_id, crc);
 			if (getenv("SEQ")) seq_check(&bufs[m.p.buffer_id], (unsigned long long)m.p.seq);
-			if (getenv("CENTRE")) { /* the output's centre pixel, for scripts/tabs-chrome.sh */
+			if (getenv("CENTRE")) { /* colours across the output's middle, for the tab check (cli/checks.py) */
 				const struct ibuf *cb = &bufs[m.p.buffer_id];
-				const uint8_t *cp = (const uint8_t *)last_map + ((size_t)cb->h / 2 * cb->w + cb->w / 2) * 4;
 				struct timespec ct;
 				clock_gettime(CLOCK_MONOTONIC, &ct);
-				printf("dlp-check: centre seq %llu rgb %02x%02x%02x t %.1f\n", (unsigned long long)m.p.seq,
-				       cp[cb->rgba ? 0 : 2], cp[1], cp[cb->rgba ? 2 : 0], ct.tv_sec * 1e3 + ct.tv_nsec / 1e6);
+				printf("dlp-check: centre seq %llu rgb", (unsigned long long)m.p.seq);
+				/* Three points: one may be under the pointer, or outside a tiled window. */
+				for (int i = 1; i <= 3; i++) {
+					const uint8_t *cp = (const uint8_t *)last_map + ((size_t)cb->h / 2 * cb->w + (size_t)cb->w * i / 4) * 4;
+					printf(" %02x%02x%02x", cp[cb->rgba ? 0 : 2], cp[1], cp[cb->rgba ? 2 : 0]);
+				}
+				printf(" t %.1f\n", ct.tv_sec * 1e3 + ct.tv_nsec / 1e6);
 			}
 			{
 				static long every = -1, n_seen;

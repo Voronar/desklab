@@ -7,7 +7,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 conf=${1:?configuration name (see nix/flake.nix)} action=${2:-switch}
-export KNOWN=${KNOWN:-$root/build/run/nixos/known_hosts}
+export VM=${VM:-nixos}
 gssh=$root/scripts/gssh
 before=$($gssh 'readlink -f /run/current-system')
 "$root/scripts/nixos-stage.sh" | $gssh 'sudo rm -rf /etc/nixos.new && sudo mkdir /etc/nixos.new &&

@@ -25,6 +25,7 @@ enum dlp_type {
 	DLP_FRAME_DONE = 2,  /* the compositor wants a new frame (frame callback) */
 	DLP_RELEASE = 3,     /* the buffer is free to render into again */
 	DLP_PRESENTED = 4,   /* presentation feedback for one frame */
+	DLP_OUTPUT = 5,      /* the output's refresh: after HELLO, and on a change */
 	/* producer -> viewer */
 	DLP_IMPORT = 0x81,   /* a new buffer, with its fds */
 	DLP_PRESENT = 0x82,  /* show this buffer */
@@ -74,6 +75,12 @@ struct dlp_presented {
 	uint64_t t_ns;      /* presentation time, CLOCK_MONOTONIC; 0 if discarded */
 	uint32_t refresh_ns;
 	uint32_t flags;
+};
+
+struct dlp_output {
+	struct dlp_hdr hdr;
+	uint32_t refresh_ns;
+	uint32_t pad;
 };
 
 struct dlp_plane {

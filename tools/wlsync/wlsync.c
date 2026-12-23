@@ -182,8 +182,13 @@ int main(void) {
 	double t0 = now(), tl_print = t0;
 	unsigned frame = 0, last = 0;
 	double swap_sum = 0, swap_max = 0;
+	int bw = width, bh = height;
 	while (!closed && now() - t0 < secs) {
 		wl_display_dispatch_pending(dpy);
+		/* A tiling compositor sends its real size after the first configure; without the
+		 * resize the viewport covers only part of the buffer and the rest is never drawn. */
+		if (bw != width || bh != height)
+			wl_egl_window_resize(ew, bw = width, bh = height, 0, 0);
 		frame++;
 		glViewport(0, 0, width, height);
 		glUniform4f(u_col, (float)(frame & 0xff) / 255.0f, (float)((frame >> 8) & 0xff) / 255.0f,

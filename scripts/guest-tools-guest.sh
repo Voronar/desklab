@@ -9,10 +9,26 @@ export DEBIAN_FRONTEND=noninteractive
 log() { echo "guest-tools: $*" >&2; }
 . /etc/os-release
 case " $ID ${ID_LIKE:-} " in
-  *" arch "*) family=arch gbmdir=/usr/lib/gbm ;;
+  *" fedora "*) family=fedora gbmdir=/usr/lib64/gbm ;;
   *" debian "*|*" ubuntu "*) family=debian gbmdir=/usr/lib/x86_64-linux-gnu/gbm ;;
   *) log "unsupported distro: $ID"; exit 1 ;;
 esac
+
+# 0. What the module needs to build, then a trial build: if this fails, nothing in the guest
+#    has changed yet.
+quiet() { # log name, command...
+  local l=/tmp/desklab-gt/$1.log; shift
+  "$@" >"$l" 2>&1 || { tail -20 "$l"; log "failed: $*"; exit 1; }
+}
+if [ $family = fedora ]; then
+  # dkms wants kernel-devel-matched; without a version that brings in a second, newer kernel.
+  quiet packages dnf install -y dkms gcc make egl-wayland "kernel-devel-matched-$(uname -r)"
+  # The line above may upgrade libzstd alone; zstd refuses another version, and dracut needs it.
+  quiet zstd dnf upgrade -y zstd
+fi
+cp -a "$gt/src" "$gt/trial"
+quiet trial make -j"$(nproc)" -C "/lib/modules/$(uname -r)/build" M="$gt/trial" CONFIG_VIRTIO_GPU_NV=m modules
+rm -rf "$gt/trial"
 
 # 1. The distro's NVIDIA kernel modules must never load: there is no NVIDIA PCI
 #    device, and nvidia.ko would take char major 195 from virtio_gpu_nv.
@@ -45,12 +61,10 @@ if [ -n "$pkgs" ]; then
   apt-get remove -y --purge $pkgs >/tmp/desklab-gt/apt.log 2>&1 || { tail -20 /tmp/desklab-gt/apt.log; exit 1; }
 fi
 else
-  # Arch: nothing to remove on a minimal install. A distro driver there may be a
-  # dependency of the desktop (opengl-driver), so leave removing it to the user.
-  pkgs=$(pacman -Qq | grep -E '^(lib32-)?(nvidia|opencl-nvidia)(-|$)' | grep -vE '^nvidia-settings$' || true)
+  # Nothing to remove on a stock install. A driver there was the user's choice, and may be a
+  # dependency of the desktop, so leave removing it to them.
+  pkgs=$(rpm -qa --qf '%{NAME}\n' | grep -E '^(akmod-|kmod-|xorg-x11-drv-)nvidia' || true)
   [ -z "$pkgs" ] || { log "remove the distro's NVIDIA driver first: $(echo $pkgs)"; exit 1; }
-  pacman -S --noconfirm --needed dkms gcc make egl-wayland >/tmp/desklab-gt/pacman.log 2>&1 ||
-    { tail -20 /tmp/desklab-gt/pacman.log; exit 1; }
 fi
 
 # 3. Host NVIDIA userspace, system-wide.
@@ -90,9 +104,32 @@ DEST_MODULE_LOCATION[0]="/updates/dkms"
 AUTOINSTALL="yes"
 EOF
 dkms install "$name/$dver" -k "$(uname -r)" >/tmp/desklab-gt/dkms.log 2>&1 || { tail -30 /tmp/desklab-gt/dkms.log; exit 1; }
+if [ $family = fedora ]; then
+  # A new kernel becomes the default even when the module did not build for it, and would
+  # start without a picture. Runs after DKMS and after the boot entry is chosen.
+  mkdir -p /etc/kernel/install.d
+  cat > /etc/kernel/install.d/99-zz-desklab.install <<'EOF'
+#!/usr/bin/bash
+[ "$1" = add ] || exit 0
+modinfo -k "$2" virtio_gpu_nv >/dev/null 2>&1 && exit 0
+old=/boot/vmlinuz-$(uname -r)
+[ "$2" != "$(uname -r)" ] && [ -e "$old" ] && grubby --set-default "$old" >/dev/null
+echo "desklab: no virtio_gpu_nv for kernel $2, the default stays $(uname -r). See: dkms status" >&2
+exit 0
+EOF
+  chmod 755 /etc/kernel/install.d/99-zz-desklab.install
+fi
 log "module: $(modinfo -n virtio_gpu_nv) ($(modinfo -F vermagic virtio_gpu_nv | cut -d' ' -f1))"
 
-if [ $family = arch ]; then mkinitcpio -P; else update-initramfs -u; fi >/tmp/desklab-gt/initramfs.log 2>&1 ||
-  log "initramfs update failed (see /tmp/desklab-gt/initramfs.log)"
+# Copied from /tmp, so SELinux labels have to be set for the new place.
+if command -v restorecon >/dev/null; then
+  restorecon -RF /opt/desklab /etc/kernel /etc/ld.so.conf.d /etc/modprobe.d /etc/glvnd /etc/vulkan /etc/egl \
+    /usr/share/nvidia /usr/src/$name-$dver $gbmdir /usr/local/bin
+fi
+case $family in
+  fedora) dracut -f --kver "$(uname -r)" ;;
+  debian) update-initramfs -u ;;
+esac >/tmp/desklab-gt/initramfs.log 2>&1 ||
+  { tail -5 /tmp/desklab-gt/initramfs.log; log "initramfs update failed"; exit 1; }
 log "libs: $(ldconfig -p | grep -c "$opt") entries from $opt; libEGL_nvidia -> $(ldconfig -p | awk '/libEGL_nvidia.so.0 /{print $NF; exit}')"
-log "done; boot with scripts/cosmic-nvgpu-run.sh"
+log "done; power off, then start it with desklab up"

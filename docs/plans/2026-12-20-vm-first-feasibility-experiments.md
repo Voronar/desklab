@@ -1,41 +1,64 @@
 # Plan: VM-first feasibility experiments (QEMU + virtio-nvgpu + zero-copy viewer)
 
+> **Closed 2026-12-23**, replaced by [desklab 0.1](2026-12-23-desklab-0.1.md). Kept as history, and for the details of the open tasks that plan refers to.
+
 How this file works: **To do** holds only open work, in order. When a task passes, it becomes one line under **Done**, and its details go to [the findings](../exp-findings.md).
 
 ## End goal
 - A maintainable tool to use instead of virt-manager or VirtualBox for experimenting with Linux desktops (COSMIC, Hyprland, niri, GNOME, KDE) on an NVIDIA host.
 - Performance has to feel close to native, not hit a number by every means. Choose standard interfaces (KMS, upstream Wayland protocols, vhost-user) and small local patches over bespoke tricks, and drop work that only improves a benchmark.
 
-## Where we are (2026-12-22)
+## Where we are (2026-12-23)
 - The stock Pop!_OS COSMIC session runs on QEMU with the guest rendering on the RTX 4070. Its frames reach a host window with no CPU copy, paced by the host display. Login, panel, dock, Firefox and Chrome work through forwarded input.
 - Feasibility is shown. What remains is correctness under pressure, recovery, latency, the other desktops, and the performance gate.
 - A minimal Hyprland session on Arch also runs, on the first boot and with no driver changes.
 - The NixOS desktop lab works: Hyprland and niri are configurations of one guest, and switching takes about 10 s.
-- **Next: N5** in Exp 7 (put ahead of the other tasks by the user, 2026-12-22), then N6, then task 1.
+- Noctalia 5 runs in the same guest on Hyprland and on niri, and passes N6's checks on both.
+- Guest desktops run at the host panel's 120 Hz: the guest gets a mode at that refresh and flip times on the host's vblanks (task 8, taken early by the user, 2026-12-23).
+- Dux Modular Shell, built on a Quickshell fork, runs on the Arch guest with Hyprland at the panel's 120 Hz. It takes the place of the plain Quickshell test (N5), dropped by the user 2026-12-23.
+- **Next: Exp 8** (the new set of guests), which takes in tasks 2 and 3. Task 13 is postponed.
 
 ## To do, in order
 
-### Exp 7: NixOS desktop lab (next)
-One NixOS guest in which each desktop is a small config file, so trying another compositor or shell is a rebuild instead of a new VM. Hyprland is the base; then Quickshell, then Noctalia. N1–N4 are done. A desktop is a file in `nix/desktops/` plus a line in `nix/flake.nix`; `scripts/nixos-deploy.sh <configuration>` switches to it.
+### Exp 7: NixOS desktop lab (N1–N4 and N6 done, N5 dropped)
+One NixOS guest in which each desktop is a small config file, so trying another compositor or shell is a rebuild instead of a new VM. Hyprland is the base; Noctalia runs on it and on niri. A desktop is a file in `nix/desktops/` plus a line in `nix/flake.nix`; `scripts/nixos-deploy.sh <configuration>` switches to it.
 
-- **N5. Quickshell on Hyprland** (0.3.2 in nixpkgs). Quickshell is a toolkit, not a finished shell, so start with a small bar of our own: workspaces, window title, clock, one popup. It replaces Waybar.
-  - What it tests: Qt Quick rendering on NVIDIA EGL, layer-shell surfaces, blur and animations.
-  - Pass: the bar and popup work with input; the SEQ check passes with the bar visible; no fence errors or `event_vq full`.
-- **N6. Noctalia**, on Hyprland first, then on niri (26.04 in nixpkgs).
-  - Noctalia 5 (5.6.0 in nixpkgs) is a native rewrite that no longer uses Quickshell; nixpkgs has removed the old Quickshell-based version. So it is a separate test from N5, not a step on top of it.
-  - niri is a new compositor for us, built on smithay like cosmic-comp. Bare niri runs and passes the SEQ check; its Chromium tab-switch test is inconclusive (white page centre), so settle that first.
-  - Pass, on each compositor: bar, launcher, notifications and lock screen work; the SEQ and tab-switch tests pass.
+- **N6. Noctalia** — **passed** 2026-12-23 on Hyprland (`hyprland-noctalia`) and on niri 26.04 (`niri-noctalia`).
+  - Noctalia 5 (5.6.0 in nixpkgs) is a native rewrite that no longer uses Quickshell; nixpkgs has removed the old Quickshell-based version. So it says nothing about Quickshell; the DMS run on Arch covers that.
+  - niri is a new compositor for us, built on smithay like cosmic-comp. Bare niri passes the SEQ and tab-switch tests; the white page centre seen at first was the pointer, a fault in the test.
+  - Pass, on each compositor: bar, launcher, notifications and lock screen work (`scripts/noctalia-check.sh`); the SEQ and tab-switch tests pass.
 - **Record for each desktop:** what needed changing in the driver, backend or guest tools. Problems with buffers, pointer or timing go to tasks 5–8 instead of being worked around here.
-- **Question for the user:** after our own bar, should N5 also run a full Quickshell-based shell (for example Caelestia or DankMaterialShell)?
+
+### Exp 8: four guests, one command (agreed 2026-12-23, not started)
+Fewer systems to look after, each with one job. Arch retires; KDE neon was considered and dropped in favour of Fedora KDE.
+
+- **`nixos`**: experiments with compositors and shells (Hyprland, niri, Noctalia, Dux). All customizing happens here, in `nix/`.
+- **`fedora-gnome`** and **`fedora-kde`**: Fedora 45, stock GNOME 51 and Plasma 6.8.
+- **`pop`**: stock Pop!_OS 26.04 with COSMIC, the Debian-based guest. It keeps the guest tools honest on a second distro family.
+- **Stock** means the distro's defaults plus only our SSH key, the guest tools, automatic login and no idle lock. Each stock guest is a clean base disk with an overlay, so a reset throws the overlay away.
+
+Steps, in order:
+- **G1. The `desklab` command.** `list`, `up`, `down`, `ssh`, `reset` and `switch <desktop>` (NixOS only), each taking a guest's name. It replaces passing disk paths, `KNOWN=` and the COSMIC-named launcher.
+  - A small file per guest holds its disk, SSH port and sizes; each guest gets its own port and known_hosts. Includes task 3 (private run directory, explicit backend limits).
+  - One guest at a time, as today: `up` refuses while another runs. `reset` asks first.
+  - Pass: every existing guest starts, answers SSH and shuts down cleanly by name; the test scripts take a guest's name.
+- **G2. Dux on NixOS**, as `hyprland-dux` (`dux-shell` 2.1.2 in our nixpkgs; Arch had 2.2.1).
+  - Pass: `scripts/shell-fps.sh` within noise of the Arch numbers in the findings; SEQ and tab-switch tests pass.
+- **G3. Retire Arch.** Remove its install scripts and the Arch branch of the guest tools; the findings stay. Delete `arch.qcow2` and `arch-dms.qcow2` (6 GB) only after the user confirms.
+- **G4. Guest tools for Fedora.** Add a Fedora branch: dnf, dracut, `/usr/lib64` and SELinux left enforcing. Do task 2 in the same pass, so Debian and Fedora share the safer order (build first, then remove).
+  - Fedora's releases are fixed but its kernel moves within one (7.2 now, 7.3 expected). Test one kernel update: DKMS must rebuild the module, and a failed build must leave the old kernel bootable.
+- **G5. Fedora GNOME**, installed unattended from Fedora's unmodified network installer with a kickstart file, so it can be rebuilt.
+  - Pass: login, input, Firefox and Chrome work; the CRC, SEQ and tab-switch tests pass; frame rate measured at 120 Hz. First run of Mutter as a guest compositor, so expect cursor and GPU-selection problems (task 10).
+- **G6. Fedora KDE**, from the same kickstart with the KDE package set. Same pass criteria, first run of KWin.
+- **G7. Bring Pop into line.** Rename `cosmic-nvgpu` to `pop`, script its automatic login and idle settings (made by hand today), and measure COSMIC at 120 Hz.
 
 ### Exp 3: finish the stock guest and guest tools
-1. **CRC check in the stock guest.** Run the Exp 2 Step 1 check on `cosmic-nvgpu.qcow2`, with `dlp-check` in place of the viewer.
-   - Pass: 180/180 frames identical. This closes the Exp 3 pass criteria.
-2. **Harden the guest tools installer** (`guest-tools-guest.sh`).
+1. **CRC check in the stock guest** — **passed** 2026-12-23, see Done. With it, the Exp 3 pass criteria are met.
+2. **Harden the guest tools installer** (`guest-tools-guest.sh`). Done as part of G4.
    - Build the DKMS module before removing the distro's NVIDIA packages. Today it purges first, so a failed build leaves the guest with no driver.
    - Snapshot the overlay before installing, and document rollback.
    - Pin the tested combination (host driver 595.112.07, guest kernel 7.2.15-76070215-generic) and refuse others unless forced.
-3. **Harden the launcher** (`cosmic-nvgpu-run.sh`).
+3. **Harden the launcher** (`cosmic-nvgpu-run.sh`). Done as part of G1.
    - Put the QMP, vhost-user and present sockets in a private 0700 per-VM directory, `$XDG_RUNTIME_DIR/desklab/<vm>/`, instead of `build/run/<disk>/`.
    - Pass the backend's `--caps` and `--vram-limit-mib` explicitly (today neither is set).
 
@@ -55,16 +78,20 @@ One NixOS guest in which each desktop is a small config file, so trying another 
 7. **Host-drawn pointer.** Today the pointer is part of the guest's frame and lags by the whole pipeline.
    - Add a KMS cursor plane. The backend forwards its image and hotspot, and the viewer sets it as its wl_pointer cursor. Position stays the absolute tablet's.
    - Check how cosmic-comp fills a cursor plane (GBM bo or dumb buffer; NVIDIA can't render LINEAR).
-8. **Real refresh timing in flip events.** Flip events carry the guest send time and no vblank sequence, so cosmic-comp guesses when to repaint.
-   - It also halves EGL clients' frame rate with egl-wayland2 1.0.2 or later, which paces by the reported refresh: 49 fps on a 120 Hz panel, against 112 with 1.0.1. A 120 Hz mode alone gives 86.
-   - Give flips the host's presented time on the guest clock, plus a sequence counter, and offer a mode at the viewer's refresh.
-   - Remeasure with `scripts/desk-latency.sh nixos`. Before, in COSMIC at 60 Hz: commit→presented p50 25 ms continuous, 31–36 ms (p95 55–60 ms) for sporadic updates.
+8. **Real refresh timing in flip events** — **passed** 2026-12-23 (patch 0008), see Done.
+   - Left over: Hyprland doesn't take a new mode on a connected output, so moving the viewer to a monitor with another refresh needs a new guest session. COSMIC has the 0008 module but hasn't been remeasured; its session restores a saved 60 Hz mode until 120 is picked in its display settings.
 9. **Device reset recovery.** On a virtio reset, the backend tears down the guest's RM clients, exports and fences, and answers again.
    - Pass: held framebuffers and pending fences end with errors, not hangs, and QEMU shuts down cleanly. Task 6 decides how large this is.
-10. **Validate the remaining desktops:** COSMIC, then GNOME and KDE Plasma (as Exp 7 configurations if that works well). Hyprland, Quickshell, Noctalia and niri are in Exp 7.
+10. **Validate the remaining desktops:** COSMIC on Pop (G7), then GNOME and KDE Plasma on Fedora (G5, G6). Hyprland, niri and Noctalia are in Exp 7.
     - COSMIC: recheck cosmic-term, and measure viewer-paced runs with the host screen on.
     - All: mode from the viewer's window size, and hotplug. Report a physical size on the virtual connector (Hyprland's auto scale picked 2 without one). Mutter and KWin may need dumb buffers for cursors.
     - Watch for GBM/EGL device-selection issues. Use Sway and Weston only for debugging.
+
+13. **Survive the host GPU going to sleep.** Seen once (Arch, 2026-12-23): QEMU stopped the VM with "kvm run failed Bad address" after the host had been idle for minutes. Likely cause, not reproduced: with the host's screen blanked the GPU suspends and NVIDIA's driver revokes the mappings behind the guest's window; a guest access starts the wake-up, but KVM tries only once and QEMU treats the error as fatal.
+    - **Postponed** (user, 2026-12-23). Until then the user keeps GNOME from blanking the screen while a VM runs.
+    - The one attempt to reproduce it was inconclusive: the screen went off as intended, and the user, seeing no signal, restarted the computer before the test ended. Whether the host was still working is unknown. Next time, agree on the moment and the duration first, and check the host over SSH from another device.
+    - Candidate fix: QEMU retries that error for a bounded time. Workaround: keep the GPU awake while a VM runs (`power/control` = `on`, needs root).
+    - Pass: the guest survives 10 minutes with the host's screen blanked.
 
 ### Exp 6: performance gate (last)
 11. **Extend the measurement harness** (Exp 5; grows alongside the tasks above). Add guest page-flip timestamps, VMM and backend CPU%, and GPU%. Optional: camera-based input-to-photon latency.
@@ -75,7 +102,7 @@ One NixOS guest in which each desktop is a small config file, so trying another 
     - Pass: 0 CPU readbacks; guest misses at most host baseline + 1 per 1000 (wp_presentation gaps over 1.5× refresh); under 1 frame of added latency (host clocks, producer hand-off → presented).
     - Record CPU for the backend, QEMU's vCPUs and the viewer, plus one run with default power management.
     - Rerun with locked clocks: the Exp 1 frame loop on QEMU, and the VirGL/Venus controls left from Exp 0 (Hyprland, p95/p99 presented frame times).
-    - Responsiveness: one real-desktop run at the panel's 120 Hz with default clocks and sporadic input (`wlsync GAP_MS`, typing). It needs a guest KMS mode at the viewer's refresh; today there are only 60 Hz modes.
+    - Responsiveness: one real-desktop run at the panel's 120 Hz with default clocks and sporadic input (`wlsync GAP_MS`, typing). The guest has a KMS mode at the viewer's refresh since task 8.
 
 ### Alongside: upstreaming
 Open issues now and send independent fixes as small PRs (decided 2026-12-21). Each is drafted here and posted only after the user reviews it.
@@ -97,6 +124,7 @@ Open issues now and send independent fixes as small PRs (decided 2026-12-21). Ea
 - CUDA: not planned. It needs an aperture at fixed host addresses, which QEMU can't place.
 
 ## Decisions and constraints
+- **Guests** (user, 2026-12-23): NixOS for experiments, stock Fedora for GNOME and Plasma, Pop!_OS kept as the Debian-based guest. Arch goes.
 - **"Unmodified ISO"** (user, 2026-12-20): the ISO boots unmodified on plain virtio-vga, then a guest tools step, like VirtualBox Guest Additions, installs the nvgpu module and the NVIDIA userspace matching the host driver.
 - **Trust model** (2026-12-21): NVIDIA acceleration is for trusted guests. The backend replays guest requests through the host driver and shares guest RAM with QEMU; its sandbox limits damage but isn't an isolation boundary. Unfamiliar images run on virtio-vga by default, and virtio-nvgpu is an explicit per-VM choice.
 - **Guest PAT:** on Intel hosts every VMM must honour it (QEMU 11+ with `honor-guest-pat=on`), or the GPU never sees guest writes.
@@ -111,10 +139,12 @@ Open issues now and send independent fixes as small PRs (decided 2026-12-21). Ea
 - **Exp 3 so far:**
   - QEMU smoke test (2026-12-20): Exp 1 and Exp 2 results reproduced on QEMU 11.2.50, after four fixes.
   - Stock Pop!_OS guest (2026-12-21): overlay disk, guest tools v0, launcher, input forwarding; offscreen-draw 5/5.
+  - CRC check in the stock guest (2026-12-23): 180/180 frames identical.
 - **Exp 4 so far:**
   - Virtual KMS spike (2026-12-20): Weston's desktop through guest page-flips, 997/997 flips completed by host events.
   - COSMIC session (2026-12-21): greeter, login and apps. The viewer uses explicit sync with Mutter and survives failed imports and resizes.
   - Fence forwarding (2026-12-21, patch 0007): Chrome's tab-switch flicker is gone, 0 back-and-forths; atomic kmscube and Weston's explicit sync work.
+  - Refresh timing (2026-12-23, patch 0008): NixOS clients went from 46 to 110–112 fps on Hyprland and from 60 to 119–120 on niri, on a 120 Hz panel.
   - Hyprland on Arch (2026-12-22): unattended install, guest tools on a second distro and kernel (7.3.9), session with working input; the SEQ frame check and the Chromium tab-switch test pass. Frame rate and latency moved to N3.
 - **Exp 5 so far:** `measure-control.sh`, `frameloop`, per-frame viewer CSVs, presenter event counters.
 - **Exp 7 so far** (2026-12-22): N1 unattended NixOS install, N2 guest tools as a module, N3 Hyprland (SEQ and tab-switch tests pass, frame rate and latency measured), N4 switching between Hyprland and niri with one command.

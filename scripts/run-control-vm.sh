@@ -5,7 +5,9 @@
 # SSH into the guest: ssh -p 2222 -i build/ssh/desklab_ed25519 <user>@127.0.0.1
 # Env: QEMU_BIN=<qemu binary> (default: system qemu), PAT=on|off|auto (needs QEMU >= 11;
 #      honor guest PAT, required on Intel hosts for blob/host-visible memory).
-#      SEED=<iso>  attach a cloud-init NoCloud seed (see scripts/arch-install.sh).
+#      HEADLESS=1  no window (unattended installs)
+#      SSH_PORT=<port>  instead of 2222, here and for scripts/gssh
+#      SEED=<iso>  attach an installer's answer disk (see scripts/fedora-install.sh).
 #      SSHKEY=<.pub>  allow this key for root in a guest whose systemd reads SMBIOS
 #             credentials (NixOS live ISO, see scripts/nixos-install.sh).
 set -euo pipefail
@@ -52,11 +54,12 @@ args=(
   -device "$gpu"
   -display "gtk,gl=$([ "$mode" = safe ] && echo off || echo on),show-cursor=on"
   -device qemu-xhci -device usb-tablet
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22 -device virtio-net-pci,netdev=n0
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT:-2222}-:22 -device virtio-net-pci,netdev=n0
   -drive file="$disk",if=virtio,format=qcow2,discard=unmap
   -qmp unix:"$run/qmp.sock",server=on,wait=off
   -serial file:"$run/serial.log"
 )
+[ -n "${HEADLESS:-}" ] && args+=(-display none)
 [ -n "$iso" ] && args+=(-drive if=none,id=cd0,file="$iso",media=cdrom,readonly=on -device ide-cd,drive=cd0,bootindex=0)
 if [ -n "${SSHKEY:-}" ]; then
   # systemd-tmpfiles reads extra lines from this credential. (NixOS doesn't ship

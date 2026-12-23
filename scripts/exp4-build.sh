@@ -16,29 +16,10 @@ make -s -C "$x/driver-src" KDIR="$kdir" > "$x/module-build.log" 2>&1 || { cat "$
 grep -i 'warning' "$x/module-build.log" || true
 echo "built: $x/driver-src/virtio_gpu_nv.ko"
 
-gcc -O2 -g -Wall -Wextra -Wno-missing-field-initializers -I"$root/tools/present" \
-  $(pkg-config --cflags libdrm gbm egl glesv2) -o "$x/gbmprobe" "$root/tools/gbmprobe/gbmprobe.c" \
-  $(pkg-config --libs libdrm gbm egl glesv2)
-echo "built: $x/gbmprobe"
+"$root/scripts/build.sh" tools
 
 # tools/smithayprobe goes in too when built (not built here, it pulls smithay):
 #   cd tools/smithayprobe && cargo build --release --target-dir ../../build/target-smithayprobe
-xdg=/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
-mkdir -p "$x/wlsync-gen"
-wayland-scanner client-header "$xdg" "$x/wlsync-gen/xdg-shell-client-protocol.h"
-wayland-scanner private-code "$xdg" "$x/wlsync-gen/xdg-shell-protocol.c"
-pt=/usr/share/wayland-protocols/stable/presentation-time/presentation-time.xml
-wayland-scanner client-header "$pt" "$x/wlsync-gen/presentation-time-client-protocol.h"
-wayland-scanner private-code "$pt" "$x/wlsync-gen/presentation-time-protocol.c"
-gcc -O2 -g -Wall -Wextra -Wno-missing-field-initializers -I"$x/wlsync-gen" \
-  $(pkg-config --cflags wayland-client wayland-egl egl glesv2) -o "$x/wlsync" \
-  "$root/tools/wlsync/wlsync.c" "$x/wlsync-gen/xdg-shell-protocol.c" "$x/wlsync-gen/presentation-time-protocol.c" \
-  $(pkg-config --libs wayland-client wayland-egl egl glesv2)
-echo "built: $x/wlsync"
-
-gcc -O2 -g -Wall -Wextra -Wno-missing-field-initializers $(pkg-config --cflags gbm egl glesv2) \
-  -o "$x/fenceprobe" "$root/tools/fenceprobe/fenceprobe.c" $(pkg-config --libs gbm egl glesv2)
-echo "built: $x/fenceprobe"
 
 if [ "${1:-}" = update ]; then
   img=$x/rootfs.ext4

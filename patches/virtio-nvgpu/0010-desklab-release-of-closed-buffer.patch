@@ -1,0 +1,75 @@
+desklab 0.1: tell the guest about the release of a buffer it has closed
+
+When a program exits while the viewer shows its buffer (a compositor scanning
+out a fullscreen client), the backend kept the later RELEASE to itself. The
+guest's display still held the framebuffer: it waited 100 ms for its watchdog
+and lost one of four hold slots ("no free hold slot").
+Applies after 0001-0009.
+
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -248,13 +248,14 @@
+                     self.stats.releases += 1;
+                     self.held.remove(&id);
+                     if self.doomed.remove(&id) {
+-                        // The guest closed it already: tell the viewer now,
+-                        // and nobody in the guest is waiting for it.
++                        // The guest closed it already: tell the viewer now.
+                         self.destroy_now(id);
+-                    } else {
+-                        out.push(GuestEvent { kind: PRESENT_EVENT_RELEASE, buffer_id: id, seq: 0,
+-                                              t_host_ns: now_ns(), refresh_ns: 0, flags: 0 });
+                     }
++                    // Also for a closed buffer: the program that made it may
++                    // be gone, but the guest's display holds its framebuffer
++                    // until this comes, and waits for it before the next flip.
++                    out.push(GuestEvent { kind: PRESENT_EVENT_RELEASE, buffer_id: id, seq: 0,
++                                          t_host_ns: now_ns(), refresh_ns: 0, flags: 0 });
+                 }
+                 DLP_PRESENTED if b.len() >= 32 => {
+                     self.stats.presented += 1;
+@@ -531,15 +532,41 @@
+         out
+     }
+ 
+-    #[test]
+-    fn a_new_viewer_gets_the_current_frame() {
+-        let path = std::env::temp_dir().join(format!("present-test-{}.sock", std::process::id()));
++    /// A presenter whose owner 1 has exported host handle 7 as buffer 5.
++    fn presenter(name: &str) -> (std::path::PathBuf, Presenter, PresentReq) {
++        let path = std::env::temp_dir().join(format!("present-{name}-{}.sock", std::process::id()));
+         let mut p = Presenter::listen(&path).unwrap();
+         let mut req = PresentReq::default();
+         (req.width, req.height, req.n_planes, req.host_handle) = (64, 64, 1, 7);
+         let desc = Desc { fourcc: 0, width: 64, height: 64, n_planes: 1, modifier: 0, planes: req.planes };
+         let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"buf".as_ptr(), libc::MFD_CLOEXEC)) };
+         p.buffers.insert((1, 7), Exported { id: 5, fd: Arc::new(fd), desc });
++        (path, p, req)
++    }
++
++    #[test]
++    fn the_guest_hears_of_a_release_after_closing_the_buffer() {
++        let (path, mut p, req) = presenter("closed");
++        let v = viewer(&path);
++        hello(&v);
++        p.link().lock().unwrap().pump();
++        p.present(-1, 1, &req).unwrap();
++        p.forget_owner(1); // its program exits while the viewer shows the buffer
++        assert_eq!(received(&v), [(DLP_IMPORT, 5), (DLP_PRESENT, 5)]);
++        let mut m = msg(DLP_RELEASE);
++        put32(&mut m, 5);
++        put32(&mut m, 0);
++        let m = finish(m);
++        unsafe { libc::send(v.as_raw_fd(), m.as_ptr() as *const _, m.len(), 0) };
++        let events = p.link().lock().unwrap().pump();
++        assert!(events.iter().any(|e| e.kind == PRESENT_EVENT_RELEASE && e.buffer_id == 5));
++        assert_eq!(received(&v), [(DLP_DESTROY, 5)]);
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn a_new_viewer_gets_the_current_frame() {
++        let (path, mut p, req) = presenter("current");
+         let link = p.link();
+         let pump = || link.lock().unwrap().pump();
+ 

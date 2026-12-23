@@ -1,0 +1,6 @@
+# Stock Pop!_OS 26.04 with COSMIC, plus the guest tools: the Debian-based guest.
+# `base` is the disk prepared by hand (docs/setup.md) and is never written; `disk` is an overlay on it,
+# made on the first start and thrown away by `desklab reset pop`.
+disk = "pop.qcow2"
+base = "pop-base.qcow2"
+port = 2202

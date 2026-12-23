@@ -1,0 +1,290 @@
+desklab 0.1: a new viewer gets the frame the guest shows now
+
+An idle desktop presents nothing, so a viewer that connected then stayed empty
+until something changed. The backend keeps the last presented buffer and sends
+it after a viewer's HELLO. The viewer's RELEASE for it also frees the guest's
+hold on that frame, which no message did before.
+Applies after 0001-0008.
+
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -60,10 +60,18 @@
+ 
+ struct Exported {
+     id: u32,
+-    fd: OwnedFd,
++    fd: Arc<OwnedFd>,
+     desc: Desc,
+ }
+ 
++/// The frame the guest shows now.
++struct Current {
++    id: u32,
++    fd: Arc<OwnedFd>,
++    desc: Desc,
++    seq: u64,
++}
++
+ #[derive(Default, Debug, Clone, Copy)]
+ pub struct PresentStats {
+     pub presents: u64,
+@@ -101,6 +109,10 @@
+     /// out on RELEASE, so the viewer never sees a PRESENT for a buffer it was
+     /// already told to forget.
+     doomed: HashSet<u32>,
++    /// What a new viewer gets first: an idle desktop presents nothing.
++    current: Option<Current>,
++    /// The current viewer has been sent a frame.
++    shown: bool,
+     pub stats: PresentStats,
+ }
+ 
+@@ -134,6 +146,22 @@
+     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+ }
+ 
++fn import_msg(id: u32, d: &Desc) -> Vec<u8> {
++    let mut v = msg(DLP_IMPORT);
++    put32(&mut v, id);
++    put32(&mut v, d.fourcc);
++    put32(&mut v, d.width);
++    put32(&mut v, d.height);
++    put32(&mut v, d.n_planes);
++    put32(&mut v, 0);
++    put64(&mut v, d.modifier);
++    for p in &d.planes {
++        put32(&mut v, p.offset);
++        put32(&mut v, p.stride);
++    }
++    finish(v)
++}
++
+ impl ViewerLink {
+     /// The fds worth waiting on: the listener, and the viewer if any.
+     pub fn poll_fds(&self) -> (RawFd, Option<RawFd>) {
+@@ -158,6 +186,7 @@
+             self.imported.clear();
+             self.held.clear();
+             self.doomed.clear();
++            self.shown = false;
+         }
+     }
+ 
+@@ -205,6 +234,9 @@
+             match get32(b, 0) {
+                 DLP_HELLO if b.len() >= 16 => {
+                     log::info!("present: viewer HELLO, {} format/modifier pairs", get32(b, 12));
++                    if !self.shown {
++                        self.show_current(now_ns());
++                    }
+                 }
+                 DLP_FRAME_DONE if b.len() >= 16 => {
+                     self.stats.frame_done += 1;
+@@ -276,6 +308,36 @@
+         false
+     }
+ 
++    /// Present the current frame to the viewer, importing it first if it is
++    /// new there. False if there is no viewer or it could not take it.
++    fn show_current(&mut self, t_recv: u64) -> bool {
++        let Some(c) = &self.current else { return false };
++        let (id, seq) = (c.id, c.seq);
++        if !self.imported.contains(&id) {
++            // One dma-buf serves every plane of these single-object buffers.
++            let (fd, m, n) = (c.fd.clone(), import_msg(id, &c.desc), c.desc.n_planes as usize);
++            if !self.send(&m, &vec![fd.as_raw_fd(); n]) {
++                return false;
++            }
++            self.imported.insert(id);
++        }
++        // Host times: the guest's clock is not this one, so the viewer's
++        // latencies are measured from when the backend received the frame.
++        let mut v = msg(DLP_PRESENT);
++        put32(&mut v, id);
++        put32(&mut v, 0);
++        put64(&mut v, seq);
++        put64(&mut v, t_recv);
++        put64(&mut v, t_recv);
++        if !self.send(&finish(v), &[]) {
++            return false;
++        }
++        self.stats.sent += 1;
++        self.held.insert(id);
++        self.shown = true;
++        true
++    }
++
+     fn destroy_now(&mut self, id: u32) {
+         if self.imported.remove(&id) {
+             let mut v = msg(DLP_DESTROY);
+@@ -287,6 +349,9 @@
+ 
+     /// The guest closed buffer `id`.
+     fn forget(&mut self, id: u32) {
++        if self.current.as_ref().is_some_and(|c| c.id == id) {
++            self.current = None;
++        }
+         if self.held.contains(&id) {
+             self.stats.deferred_destroys += 1;
+             self.doomed.insert(id);
+@@ -335,6 +400,8 @@
+             imported: HashSet::new(),
+             held: HashSet::new(),
+             doomed: HashSet::new(),
++            current: None,
++            shown: false,
+             stats: PresentStats::default(),
+         };
+         Ok(Self { link: Arc::new(Mutex::new(link)), buffers: HashMap::new(), next_id: 0 })
+@@ -349,22 +416,6 @@
+         self.link.lock().unwrap().stats
+     }
+ 
+-    fn import_msg(id: u32, d: &Desc) -> Vec<u8> {
+-        let mut v = msg(DLP_IMPORT);
+-        put32(&mut v, id);
+-        put32(&mut v, d.fourcc);
+-        put32(&mut v, d.width);
+-        put32(&mut v, d.height);
+-        put32(&mut v, d.n_planes);
+-        put32(&mut v, 0);
+-        put64(&mut v, d.modifier);
+-        for p in &d.planes {
+-            put32(&mut v, p.offset);
+-            put32(&mut v, p.stride);
+-        }
+-        finish(v)
+-    }
+-
+     /// Serve one Present. `drm_fd` is the owner's host render-node file.
+     /// Returns the buffer id, whether this call exported it, and whether a
+     /// viewer is connected (so the guest will get events for it).
+@@ -408,7 +459,7 @@
+                 req.host_handle, req.width, req.height, req.fourcc, req.modifier,
+                 req.planes[0].offset, req.planes[0].stride
+             );
+-            self.buffers.insert(key, Exported { id, fd, desc });
++            self.buffers.insert(key, Exported { id, fd: Arc::new(fd), desc });
+             exported = true;
+         }
+         let b = &self.buffers[&key];
+@@ -419,34 +470,14 @@
+         if exported {
+             link.stats.exports += 1;
+         }
++        link.current = Some(Current { id, fd: b.fd.clone(), desc, seq: req.seq });
+         if !link.connected() {
+             link.stats.no_viewer += 1;
+             return Ok((id, exported, false));
+         }
+-        if !link.imported.contains(&id) {
+-            // One dma-buf serves every plane of these single-object buffers.
+-            let fds = vec![b.fd.as_raw_fd(); n_planes];
+-            if !link.send(&Self::import_msg(id, &b.desc), &fds) {
+-                return Ok((id, exported, false));
+-            }
+-            link.imported.insert(id);
+-        }
+-        // Host times: the guest's clock is not this one, so the viewer's
+-        // latencies are measured from when the backend received the frame.
+-        let mut v = msg(DLP_PRESENT);
+-        put32(&mut v, id);
+-        put32(&mut v, 0);
+-        put64(&mut v, req.seq);
+-        put64(&mut v, t_recv);
+-        put64(&mut v, t_recv);
+-        if link.send(&finish(v), &[]) {
+-            link.stats.sent += 1;
+-            link.held.insert(id);
+-            Ok((id, exported, true))
+-        } else {
+-            // Not shown, so no release will come: the guest owns it again.
+-            Ok((id, exported, false))
+-        }
++        // If it is not shown, no release will come: the guest owns it again.
++        let sent = link.show_current(t_recv);
++        Ok((id, exported, sent))
+     }
+ 
+     /// The guest closed a host GEM handle: drop its export and tell the
+@@ -466,3 +497,80 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn viewer(path: &Path) -> OwnedFd {
++        let fd = unsafe { OwnedFd::from_raw_fd(libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK, 0)) };
++        let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
++        sa.sun_family = libc::AF_UNIX as _;
++        for (i, &c) in path.as_os_str().as_encoded_bytes().iter().enumerate() {
++            sa.sun_path[i] = c as _;
++        }
++        let n = std::mem::size_of::<libc::sockaddr_un>() as u32;
++        assert_eq!(unsafe { libc::connect(fd.as_raw_fd(), &sa as *const _ as *const libc::sockaddr, n) }, 0);
++        fd
++    }
++
++    fn hello(v: &OwnedFd) {
++        let mut m = msg(DLP_HELLO);
++        put32(&mut m, 1);
++        put32(&mut m, 0);
++        let m = finish(m);
++        assert_eq!(unsafe { libc::send(v.as_raw_fd(), m.as_ptr() as *const _, m.len(), 0) }, m.len() as isize);
++    }
++
++    /// The (type, buffer id) of every message waiting at the viewer.
++    fn received(v: &OwnedFd) -> Vec<(u32, u32)> {
++        let (mut out, mut b) = (Vec::new(), [0u8; 256]);
++        while unsafe { libc::recv(v.as_raw_fd(), b.as_mut_ptr() as *mut _, b.len(), 0) } > 0 {
++            out.push((get32(&b, 0), get32(&b, 8)));
++        }
++        out
++    }
++
++    #[test]
++    fn a_new_viewer_gets_the_current_frame() {
++        let path = std::env::temp_dir().join(format!("present-test-{}.sock", std::process::id()));
++        let mut p = Presenter::listen(&path).unwrap();
++        let mut req = PresentReq::default();
++        (req.width, req.height, req.n_planes, req.host_handle) = (64, 64, 1, 7);
++        let desc = Desc { fourcc: 0, width: 64, height: 64, n_planes: 1, modifier: 0, planes: req.planes };
++        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"buf".as_ptr(), libc::MFD_CLOEXEC)) };
++        p.buffers.insert((1, 7), Exported { id: 5, fd: Arc::new(fd), desc });
++        let link = p.link();
++        let pump = || link.lock().unwrap().pump();
++
++        // Nothing presented yet: nothing to show.
++        let v = viewer(&path);
++        hello(&v);
++        pump();
++        assert_eq!(received(&v), []);
++        // Presented to a connected viewer: once, not again.
++        assert_eq!(p.present(-1, 1, &req).unwrap(), (5, false, true));
++        pump();
++        assert_eq!(received(&v), [(DLP_IMPORT, 5), (DLP_PRESENT, 5)]);
++        drop(v);
++        pump();
++
++        // An idle guest: each new viewer still gets the frame, and gives it back.
++        for _ in 0..2 {
++            let v = viewer(&path);
++            hello(&v);
++            pump();
++            assert_eq!(received(&v), [(DLP_IMPORT, 5), (DLP_PRESENT, 5)]);
++            drop(v);
++            assert!(pump().iter().any(|e| e.kind == PRESENT_EVENT_RELEASE && e.buffer_id == 5));
++        }
++
++        // Closed by the guest: gone.
++        p.forget(1, 7);
++        let v = viewer(&path);
++        hello(&v);
++        pump();
++        assert_eq!(received(&v), []);
++        let _ = std::fs::remove_file(&path);
++    }
++}

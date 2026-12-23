@@ -1,0 +1,5 @@
+# Stock Fedora 45 Workstation (GNOME), plus the guest tools. scripts/fedora-install.sh gnome
+# makes the base disk; `desklab reset fedora-gnome` goes back to it.
+disk = "fedora-gnome.qcow2"
+base = "fedora-gnome-base.qcow2"
+port = 2204

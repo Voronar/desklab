@@ -6,12 +6,12 @@ window without copies. The goal is a maintainable alternative to virt-manager or
 VirtualBox for desktop experiments: close to native, built on standard pieces
 (KVM, QEMU, vhost-user, DRM/KMS, Wayland), with small local patches.
 
-Status: feasibility experiments. The guest renders on the host GPU and its frames
+Status: the feasibility experiments are done, and work towards a 0.1 has started. The guest renders on the host GPU and its frames
 reach a host Wayland window zero-copy, paced by the host display, under QEMU. A
 virtual display output (KMS) works: Weston's desktop shows in the host window
 through guest page-flips, and the stock Pop!_OS COSMIC session runs on it with native
 fences and syncobjs in the guest (Exp 4). See
-[the plan](docs/plans/2026-12-20-vm-first-feasibility-experiments.md) and
+[the plan](docs/plans/2026-12-23-desklab-0.1.md) and
 [the findings](docs/exp-findings.md).
 
 ## Architecture
@@ -62,38 +62,87 @@ A frame's path:
    wants a frame and reuses a buffer only once the host has let go of it.
 
 The guest needs its own kernel module and NVIDIA userspace matching the host
-driver; the plan is to install those as "guest tools" on a stock distro image,
-like VirtualBox Guest Additions.
+driver. The "guest tools" install those on a stock distro, like VirtualBox Guest
+Additions.
+
+## Getting started
+
+[Setup on a new computer](docs/setup.md) goes from a clone to running tests. In short:
+
+```
+scripts/check-host.sh          # what is missing here? Needs NVIDIA driver 595.112.07 (open modules)
+scripts/build.sh               # downloads and patches the upstream projects, builds everything
+./desklab test quick
+scripts/nixos-install.sh       # or scripts/fedora-install.sh gnome|kde
+./desklab test smoke nixos
+```
+
+## Using it
+
+```
+./desklab list                 # the guests and what runs
+./desklab up pop               # start one and open its window (one at a time)
+./desklab ssh pop [command]
+./desklab shot pop             # screenshot
+./desklab switch nixos niri    # another desktop on the NixOS guest
+./desklab down pop
+./desklab reset pop            # throw away everything changed in a stock guest
+```
+
+A tap on Right Ctrl switches whether shortcuts such as Super and Alt+Tab go to the guest.
+Closing the window leaves the guest running; `desklab view` opens it again.
+
+**Keep the host's screen from blanking while a guest runs:** if the GPU goes to sleep, the
+guest can stop for good ([findings](docs/exp-findings.md), last sections).
+
+## Testing
+
+```
+./desklab test quick                  # no VM, about a second
+./desklab test smoke [guest...]       # starts, right driver and mode, input, picture, shutdown
+./desklab test full [guest...]        # plus correct frames, browser, viewer restart, reboot
+./desklab test perf [guest...]        # frame rate and latency; fills the host's screen for a while
+```
+
+Tests run on a throwaway copy of the guest's disk. `--compare` shows what changed since the
+last good run; results and logs are in `build/results/tests/`. Failures we know about are in
+`tests/known-failures.toml`.
 
 ## Repository layout
 
-- `docs/plans/`: the experiment plan, with status.
+- `docs/setup.md`: from a clone to running tests. `docs/building.md`: changing upstream code.
+- `docs/plans/`: the 0.1 plan with status, and the closed experiment plan.
 - `docs/exp-findings.md`: results, measurements and what each fix was for.
-- `patches/`: local patches to the upstream projects, applied in order.
+- `patches/`: local patches to the upstream projects, applied in order on the revisions
+  pinned in `patches/sources`. `scripts/sources.sh check` verifies that `upstream/` is
+  exactly that.
   - `virtio-nvgpu/`: ABI tables for 595.112.07, an NVKMS command fix, the present
     path (0003), QEMU shared-memory support (0004), present events (0005),
     virtual KMS output (0006), fence forwarding: native fences and syncobjs in
-    the guest (0007).
+    the guest (0007), a mode at the host output's refresh and flip times on the
+    host's vblanks (0008), the current frame for a new viewer (0009), releases of closed
+    buffers (0010), the refresh again after a guest reboot (0011).
   - `qemu/`: vhost-user device config up to 4 KiB; shared-memory mappings kept
     out of the back-end's memory table.
   - `nesbox/`: honour guest PAT on Intel.
 - `viewer/`: `desklab-viewer`, the Wayland viewer (Rust).
 - `tools/present/`: the producer/viewer protocol (`dlp.h`), the test presenter
   (host and guest modes), and `dlp-check` (reads frames back for CRC checks).
-- `scripts/`: builds, guest images and experiment runs. `exp3-qemu-run.sh` runs
-  the guest on QEMU (`VIEWER=1` shows it in a window, `EXP1=1` runs the render
-  probes). `exp4-build.sh` builds the KMS guest (module, `gbmprobe`, `wlsync`,
-  an image with Weston, kmscube and cosmic-comp from `fetch-debs.py`);
-  `CASES=weston exp4-qemu-run.sh` shows Weston's desktop in the viewer,
-  `CASES=cosmic` cosmic-comp's (`CLIENTS=egl,vk,term,sync`).
-  `arch-install.sh` installs a minimal Arch + Hyprland guest unattended;
-  `guest-tools-install.sh` adds the guest tools (Pop!_OS, Arch), and
-  `cosmic-nvgpu-run.sh <disk>` boots any of the guests on the NVIDIA path.
-  `nixos-install.sh` installs the NixOS guest unattended, and
-  `nixos-deploy.sh <configuration>` rebuilds it from `nix/` and restarts its session.
-  `desk-latency.sh <vm>` measures a desktop's frame rate and latency.
+- `desklab`, `cli/`: the command below. `cli/vm.py` starts and stops guests, `cli/checks.py`
+  holds the tests.
+- `guests/`: one small file per guest: disk, SSH port, sizes. `images`: the installer ISOs,
+  with addresses and checksums.
+- `tests/`: unit tests of the command, and the list of known failures.
+- `scripts/`: `check-host.sh` says what this computer lacks. `build.sh` builds everything the
+  host needs. `images.sh` downloads and verifies the ISOs. `guest-tools-install.sh` adds the guest tools to a stock
+  guest (Pop!_OS, Fedora). `fedora-install.sh` installs a Fedora guest unattended, tools
+  included. `nixos-install.sh` installs the NixOS guest unattended,
+  `nixos-deploy.sh` is behind `desklab switch`. `noctalia-check.sh` and `shell-fps.sh` test
+  two desktop shells. The `exp*` scripts are the feasibility experiments, kept for reference:
+  `exp3-qemu-run.sh` and `exp4-qemu-run.sh` run a minimal guest without a distro.
 - `nix/`: the NixOS guest as a flake, one configuration per desktop
-  (`nix/desktops/`); `guest-tools.nix` is the guest tools as a NixOS module.
+  (`nix/desktops/`: Hyprland and niri, each bare or with the Noctalia shell);
+  `guest-tools.nix` is the guest tools as a NixOS module.
 - `tools/gbmprobe/`: NVIDIA GBM + EGL on a guest DRM node, presented per frame
   (`LOAD=N`: slow frames for the sync check).
 - `tools/wlsync/`: Wayland EGL client whose frames encode a counter;
@@ -101,13 +150,12 @@ like VirtualBox Guest Additions.
 - `tools/fenceprobe/`: EGL native fences in the guest (create, signal, host-side
   wait); `CASES=fences scripts/exp4-qemu-run.sh` runs it with offscreen-draw and
   atomic kmscube. `tools/nofence/`: LD_PRELOAD shim that hides the fence bits
-  from one process, for A/B runs. `scripts/tabs-chrome.sh`: Chrome tab-switch
-  flicker check in the COSMIC guest.
+  from one process, for A/B runs.
 - `tools/smithayprobe/`: cosmic-comp's EGL/GBM device setup (smithay at its
   pinned revision) with the full error chain, for when cosmic-comp won't start.
 
-Not in git: `upstream/` (clones of the projects below) and `build/` (everything
-built: kernels, QEMU, rootfs images, logs).
+Not in git: `upstream/` (clones of the projects below), `bin/` (installer ISOs) and `build/`
+(everything made here: QEMU, guest disks, the guests' SSH key, logs).
 
 ## Upstream projects
 

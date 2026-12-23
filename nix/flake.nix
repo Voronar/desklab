@@ -18,12 +18,15 @@
       nixosConfigurations = {
         # Plain virtio-vga, text console: installs and recovery.
         base = guest [ ];
-        # The NVIDIA path (scripts/cosmic-nvgpu-run.sh), still a text console.
+        # The NVIDIA path (desklab up), still a text console.
         nvgpu = guest [ ./guest-tools.nix ];
 
         # Desktops.
         hyprland = desktop ./desktops/hyprland.nix;
+        hyprland-dux = desktop ./desktops/hyprland-dux.nix;
+        hyprland-noctalia = desktop ./desktops/hyprland-noctalia.nix;
         niri = desktop ./desktops/niri.nix;
+        niri-noctalia = desktop ./desktops/niri-noctalia.nix;
       };
     };
 }

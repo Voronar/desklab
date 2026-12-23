@@ -317,6 +317,139 @@ Guest: `build/disks/nixos.qcow2` (64 GiB; snapshot `clean-install` is N1's state
 
 ### For later tasks
 - **niri** starts and draws with its default config. "no free hold slot" was logged once, at a session start (task 5).
-- **niri, Chromium tab switches: inconclusive.** The page centre read white in every frame, also with `--start-fullscreen`, so the test saw neither tab. Open for N6.
+- **niri, Chromium tab switches: inconclusive** (settled 2026-12-23: the test read the pointer, see N6 step 2)**.** The page centre read white in every frame, also with `--start-fullscreen`, so the test saw neither tab. Open for N6.
 - **Fence errors:** 3 of about 38,700 in the second boot, 1 of 2670 in the first; the frames were correct. The counter rose during runs of the SEQ and tab tests, which kill their client, as on Arch.
 - niri's startup hotkey panel covers the area the SEQ check samples, which reads as "mixed" frames; the config skips it.
+
+## Exp 7: Noctalia 5 on Hyprland, N6 step 1 (2026-12-23) — PASSED
+Configuration `hyprland-noctalia` (`nix/desktops/hyprland-noctalia.nix`): Noctalia 5.6.0 from the pinned nixpkgs, replacing Waybar and wofi. No driver, backend or guest tools change was needed. The Hyprland config is now generated in `nix/hyprland.nix`, shared with plain `hyprland`, whose `hyprland.lua` came out byte-identical.
+- **Surfaces** (`scripts/noctalia-check.sh`, real key presses over QMP, 22 s): 8/8. Launcher opens, starts an app and closes; control centre opens and closes; the lock screen refuses a wrong password and takes the right one. Bar, notification and settings window checked by eye in screenshots (`build/shots/nixos-hyprland-noctalia-*.png`).
+- **Rendering:** Noctalia's own GLES renderer runs on the RTX 4070 (OpenGL ES 3.2, 595.112.07).
+- **SEQ:** PASS (600 frames at ITER 2000, 250 at ITER 20000). Both run fullscreen, so the bar is not on screen.
+- **Chromium tab switches:** 0 back-and-forths (60 switches, 59 colour changes).
+- **Frame rate and latency** (`desk-latency.sh`, panel at 120 Hz, unlocked clocks): continuous 51 fps, commit→presented p50 / p95 19.5 / 21.0 ms, host recv→presented p50 7.1 ms; sporadic 7.3 / 26.3 ms. The same as plain Hyprland (49 fps, 20.0 / 23.1 ms), so the egl-wayland2 pacing gap above still sets the rate.
+- **Counters** after all of it: 13,530 fences, 0 errors; no `event_vq full`.
+- **Not tested:** compositor blur behind the shell. The layer rule is in place, but Noctalia's default panels are solid.
+- **Not available in this guest:** Wi-Fi, Bluetooth, battery and power profiles (`recommendedServices` is off: it enables NetworkManager, which would compete with networkd for the NIC SSH uses), and sound (no audio device; the bar shows 0%).
+- QEMU's QMP socket serves one client and the viewer holds it, so a script that sends keys hangs unless the viewer runs without `--qmp`. `noctalia-check.sh` restarts it that way for the run.
+
+## Exp 7: niri's tab-switch test, and Noctalia on niri, N6 step 2 (2026-12-23) — PASSED
+No driver, backend or guest tools change was needed.
+- **The white page centre was the pointer, not niri.** `dlp-check CENTRE=1` read the one pixel at the output's centre; niri starts the pointer exactly there, and its outline is white. The frames themselves showed the right tab. It now reads three points across the middle and takes the majority. Bare niri: **0 back-and-forths** (58 switches, 57 colour changes).
+- **Configuration `niri-noctalia`:** niri's default config plus an `include` with Noctalia's binds and rules. `nix/niri.nix` and `nix/noctalia.nix` hold the shared parts; the configs generated for `hyprland`, `hyprland-noctalia` and `niri` came out identical to before the split.
+- **Surfaces** (`scripts/noctalia-check.sh`): 8/8. **SEQ:** PASS (600 and 250 frames). **Chromium tab switches:** 0 back-and-forths (58 switches, 57 colour changes).
+- **Keyring dialog:** niri's NixOS module enables GNOME Keyring. With autologin nothing unlocks it, so Noctalia's request for a storage key opened "Choose password for new keyring". Now off in `nix/noctalia.nix`; the cost is that Noctalia keeps no encrypted history (clipboard, notifications) between sessions, as on Hyprland already.
+- **Frame rate and latency** (panel at 120 Hz, unlocked clocks): continuous **60 fps**, commit→presented p50 / p95 31.9 / 32.7 ms; sporadic 5.1 / 16.2 ms. On Hyprland: 51 fps, 19.5 / 21.0 ms; 7.3 / 26.3 ms. Bare niri was not measured, so this is not split between niri and Noctalia.
+  - niri logs "running faster than expected, throttling vblanks: expected refresh 16.67 ms, got vblank after 8.28 ms". It notices that our flips come at the host's 120 Hz while the mode says 60 Hz, and holds clients to 60. The likely cause of the steadier rate and of the two refreshes of latency; task 8 (real flip timestamps and a mode at the viewer's refresh) should show it.
+- **Counters:** 21,385 fences, 1 error status. It appeared during the SEQ, tab, session restart and latency steps, as in earlier runs; every frame check passed.
+
+## Arch, Hyprland and Dux Modular Shell at 120 Hz (2026-12-23) — the output holds 120, apps drop under panel animations
+Guest: `build/disks/arch-dms.qcow2`, an overlay on `arch.qcow2` (which must not change while the overlay is in use). DMS 2.2.1 (`dux-shell` from `extra`, dux-qt-runtime 0.4.88, Qt 6.12.1) replaces Waybar; Hyprland 0.57.2, egl-wayland2 1.0.1. No driver, backend or guest tools change was needed. DMS was started by hand with `dms run`; its generated Hyprland files are not included in `hyprland.lua`, so this is Hyprland's example look, with DMS's default opaque panels.
+
+`scripts/shell-fps.sh arch-dms 400 8`, 1080p guest, host on an external 4K 120 Hz monitor, unlocked clocks. Two runs per mode, in the order 60, 120, 120, 60:
+
+| Phase | Guest mode | Host fps | Late frames per 1000 | App's own fps |
+|---|---|---|---|---|
+| Host only, no VM (`exp2-host-baseline.sh`) | – | 119.4 | 4.8 | – |
+| App drawing, shell idle | 120 Hz | 119.6, 119.2 | 2, 6 | 113, 111 |
+| App drawing, shell idle | 60 Hz | 119.1, 119.4 | 8, 5 | 109, 113 |
+| App drawing, panels opening and closing | 120 Hz | 119.3, 119.6 | 5, 4 | 86, 86 |
+| App drawing, panels opening and closing | 60 Hz | 116.1, 119.3 | 20, 4 | 92, 86 |
+| Panels only | 120 Hz | 113.2, 113.1 | 23, 49 | – |
+| Panels only | 60 Hz | 117.4, 116.8 | 23, 21 | – |
+
+- With an app drawing, the output is level with the host alone. The app itself loses about a quarter of its frames while panels animate. Cause not looked into.
+- "Panels only" is not explained. The GPU sat in P5 then, and the end of an animation also counts as a late frame (any gap from 12.5 to 100 ms does).
+- The guest's 60 or 120 Hz mode made no clear difference here. A 120 Hz mode can be set at runtime: `hyprctl eval 'hl.monitor({ output = "", mode = "1920x1080@120", position = "auto", scale = 1 })'`.
+- This did not carry over to NixOS, whose egl-wayland2 1.0.2 paces by the reported refresh (see Exp 7), until task 8 below.
+- Fences: 63273 made, 0 errors. No `event_vq full`, no "no free hold slot".
+- **Flickering stripe at the top of the window: a `wlsync` bug, fixed.** It never resized its buffer after Hyprland's second configure, so in a tiled window the top 86 rows (1080 − 994) were never drawn. Before the fix 90 of 90 scanned-out frames had it, after it 0 of 90. Chromium on the same desktop: 0 of 90 frames with a change in its top 140 rows. Fullscreen runs (`desk-latency.sh`, `seq-wlsync.sh`) were not affected.
+
+## Exp 4 task 8: real refresh timing (2026-12-23) — PASSED
+Patch `patches/virtio-nvgpu/0008-desklab-refresh-timing.patch` (driver, backend, protocol), plus the viewer and `dlp.h`.
+- **Refresh:** a new dlp message, OUTPUT, carries the viewer's output refresh to the backend, which sends it on as a present event (kind 4). The connector offers the preferred size at that refresh and prefers it; a change is a hotplug event. Before the first frame the viewer names its fastest output, and presentation feedback corrects that. Hyprland and niri pick 1920x1080@120 on their own.
+- **Flip times:** each flip event names the host vblank before the flip completed, on the guest's clock, with a sequence that counts refreshes. The clock offset is the least (arrival − host time) of recent FRAME_DONEs. The grid comes from PRESENTED and is extrapolated for up to 5 s.
+  - This is not the frame's own presentation time, which the plan asked for. A flip completes about two refreshes before its frame is on the panel, so that time isn't known yet, and waiting for it would leave one frame in flight. The error is a near-constant latency.
+- Module parameters: `kms_hz` (fixed refresh), `kms_host_vblank=0` (old behaviour), `kms_lag` (below).
+
+`desk-latency.sh`, external 4K monitor at 120 Hz, 1080p guest, unlocked clocks, ITER 1 / 400:
+
+| Guest | Before, client fps | After, client fps | After, on the panel (ITER 400) | Sporadic p50 / p95 |
+|---|---|---|---|---|
+| NixOS, Hyprland | 46 / 46 | 110 / 112 | 117 fps, 22 late of 920 | 3.4 / 16.9 ms (was 8.7 / 24.8) |
+| NixOS, niri + Noctalia | 60 | 119 / 120 | 119.8 fps, 2 late of 939 | 1.5 / 9.9 ms (was 5.1 / 16.2) |
+| Arch, Hyprland + Waybar | 114 / 109–114 | – / 115 | 4 late of 973 | 3.0 / 16.4 ms (was 6.9 / 46.4) |
+
+The "was" values and niri's 60 are from Exp 7, on the laptop panel at 120 Hz.
+- niri's "running faster than expected" messages are gone.
+- **Arch with DMS**, new times on and off in turn (`shell-fps.sh`, two runs each): the same with the shell idle (119.5–119.7 fps); with panels animating 119.4 and 117.7 fps on, 115.6 and 113.6 off.
+- **What is left on Hyprland:** 2–4 % of frames are a refresh late. egl-wayland2 1.0.2 asks for each frame to be held until 0.5 ms before the vblank after the last one (its comment says 5 ms), and Hyprland then has little time left before the host's deadline. On the same guest the older egl-wayland, which has no commit timing, gets 119.7–120.0 fps.
+  - `kms_lag=1` or `2` names an earlier vblank, which ends the hold: 117–120 fps on the panel. But frames then read as presented before they were committed (p50 −1.9 ms at 1, −5 to −10 ms at 2), so the default is 0.
+  - Tried and dropped: shifting the grid by a fixed amount, or following the completions. Neither beat the variation between runs.
+  - The 120 Hz mode without the new times: 90–92 fps.
+- **Checks:** SEQ passes on NixOS with Hyprland and niri (600 and 250 frames each). Chromium tab switches on Hyprland: 0 back-and-forths (58 switches). No `event_vq full`, no kernel warnings, no "no free hold slot". Fence errors: 3 of 14408 on NixOS, in the boot that ran the tests that kill their client; 0 of 25083 on Arch.
+- **Refresh change while running**, with a stand-in viewer reporting 60 Hz: the connector's mode went 120 → 60 → 120 Hz with a hotplug event each time. Hyprland kept its old mode list; it doesn't re-read modes on a connected output.
+- The backend's unit tests: 190 pass, 3 fail, the same 3 as before the change (GPU mapping: "no SHM offset").
+- Not run: COSMIC, a real change of the monitor's refresh, guest reboot.
+
+## Exp 3 task 1: CRC check in the stock guest (2026-12-23) — PASSED
+Guest: `cosmic-nvgpu.qcow2` (Pop!_OS 26.04, kernel 7.2.15-76070215), guest tools reinstalled with 0008 (36 s, DKMS). Snapshot `before-0008` in the qcow2 is the state before that.
+- **180/180 frames identical**, 60 each at 500x400, 512x400 and 1920x1080 (modifier `0x0300000000606014`, strides 2048/2048/7680), and all 180 CRCs differ from each other. NVGPU_PRESENT round trip p50 0.22–0.27 ms, max 0.76 ms. Logs: `build/run/cosmic-nvgpu/logs/task1.*`.
+- How: `cosmic-greeter` stopped so that only the test presents, `dlp-check` in place of the viewer, the host-built `presenter` in the guest (`FPS=30 CHECK=1`, `SEQ0` from 1000000).
+- Over SSH the user has no access to the render node (a desktop login gets it through its seat). NVIDIA's Vulkan then lists the GPU but refuses the device with `VK_ERROR_EXTENSION_NOT_PRESENT`. The presenter ran as the user with the `render` group.
+- COSMIC stores a mode per output (`~/.local/state/cosmic-comp/outputs.ron`). The user's session has 60 Hz stored from before 0008, so it won't take the 120 Hz mode by itself.
+- **No login screen** (2026-12-23, set on this disk, after the snapshot): `[initial_session]` in `/etc/greetd/cosmic-greeter.toml` starts `start-cosmic` as `user` at boot (original: `cosmic-greeter.toml.before-autologin`). COSMIC's idle screen-off, which also locks, and its idle suspend are set to `None` in `~/.config/cosmic/com.system76.CosmicIdle/v1/`. Logging out still shows the login screen. The login keyring stays locked, because no password is typed.
+
+## Open: the VM stops when the host has been idle (2026-12-23)
+The Arch guest was found paused by QEMU at 18:03:30: `error: kvm run failed Bad address`, state `internal-error`, about two minutes after the last test. QEMU refuses to continue from that state, so the VM is lost. Log: `build/run/arch-dms/logs/t8arch2.qemu.log`. No earlier run's log has the error.
+- Seven CPUs were idle. The eighth was in a user program, reading offsets 0x80 and 0x84 of a mapping (high, low, high: a 64-bit GPU timer), so in GPU memory placed in the window. No guest kernel code was running, so patch 0008 isn't suspected.
+- Likely cause, from the code and the timing, not reproduced: both of the host's screens are on the NVIDIA GPU, GNOME blanks after 5 idle minutes, and runtime D3 is enabled (53 minutes suspended since boot). On suspend the driver revokes its mappings. Its fault handler (`nvidia_fault`) then only schedules the wake-up and returns `VM_FAULT_NOPAGE`; KVM's `hva_to_pfn_remapped` looks once more, finds nothing and returns `-EFAULT`; QEMU stops the VM.
+- **One attempt to reproduce it, inconclusive** (2026-12-23). A COSMIC guest (0008 module, throwaway overlay) was started at 18:29:23, and `scripts/host-blank-test.sh` was due to turn the host's screens off for 80 s about 25 s later. The monitor lost its signal, which is what the test does; the user restarted the computer before the 80 s were over (next boot 18:30:43). So it is unknown whether the host had failed or only its screen was off, and whether the GPU slept.
+- The host's kernel log of that boot ends at 18:00:25, with no NVIDIA, KVM or PCIe errors. So nothing was logged when the Arch guest stopped at 18:03 either; messages from the last minutes before the restart may be missing.
+
+## desklab 0.1, milestones 1-3: build, command, tests (2026-12-23)
+- **Build:** `scripts/build.sh` from an empty copy of the repository, downloads included: sources 6 s, QEMU 42 s, everything else about 20 s. `patches/` plus the pinned revisions reproduce `upstream/` exactly; the one thing no patch had recorded was a line in QEMU's `configure` (now `qemu/0002`).
+- **Start to SSH:** NixOS 6-7 s, Pop 12 s. Shutdown 1-3 s.
+- **NixOS passes the pixel-exact check** too: 140/140 frames. So does Pop again.
+- **A guest reboot works**, on NixOS (back in 7 s) and Pop (14 s), with correct frames afterwards. The experiment plan expected a hang here (its tasks 6 and 9). A device reset *without* a reboot has not been tried.
+- **Fence A/B control (old task 4): confirmed.** Pop with `fences=0`: Chrome's old tab came back 2 times in 24 switches; with fences, 0 in 29. The heavy `wlsync` check passes either way, so the tab test is the one that catches missing fences.
+- **Pressure on Pop, picture still correct:** one "no free hold slot" during the browser test, and `event_vq full` for a moment when the session starts after a reboot. Both are milestone 5.
+- **Performance, NixOS with niri and Noctalia, one run, unlocked clocks:** 119.7 fps on the panel against 118.5 for the same client on the host, 2.1 late frames per 1000. Sporadic commit to presented p50/p95 1.8/39.2 ms (host 13.8/27.1). The p95 was 9.9 ms in the run for patch 0008; not explained.
+
+## Dux Shell on NixOS (2026-12-23) — works; slower than on Arch because of egl-wayland2 1.0.2
+`nix/desktops/hyprland-dux.nix`: nixpkgs' `programs.dux-shell` (2.1.2) on Hyprland 0.57.2. Bar, launcher and control centre open by shortcut; the lock screen refuses a wrong password and takes the right one. The full tests pass (pixel-exact, tab switches, viewer restart, reboot); two checks first had to stop assuming a maximized browser and a colourful desktop.
+
+`scripts/shell-fps.sh <guest> 400 8`, 1080p at 120 Hz, unlocked clocks, all on the same evening:
+
+| Guest | egl-wayland for the app | App alone: host fps / app fps | Panels moving: host fps / app fps | Panels only: host fps |
+|---|---|---|---|---|
+| NixOS, 4 runs (3 for panels only) | egl-wayland2 1.0.2 | 114-117 / 109-112 | 108-110 / 66-68 | 104-107 |
+| NixOS, 2 runs | egl-wayland 1.1.24 | 118-120 / 117-120 | 117 / 109 | not run |
+| Arch, 2 runs | egl-wayland2 1.0.1 (as recorded above) | 118-120 / 110-112 | 118 / 86 | 109-111 |
+
+- **Cause of the gap with an app drawing:** the library's frame timing. Only the app's library was changed (`DRAW_ENV=__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS=...`), in the same session. This is the "what is left on Hyprland" effect from patch 0008, larger while panels animate.
+- Not worked around yet: milestone 6. The shell and Hyprland themselves still used 1.0.2 in every NixOS run.
+- Panels only: slightly slower than Arch, and the shell draws more frames (770-810 against 580). Dux is 2.1.2 here and 2.2.1 on Arch; cause not looked into.
+
+## Fedora 45 GNOME, first run of Mutter as a guest (2026-12-23)
+- **Install:** `scripts/fedora-install.sh gnome`, from the unmodified network installer. It reads its answers (`scripts/fedora.ks`) from a second disk labelled `OEMDRV`. About 7 minutes, then 1-2 minutes for the guest tools. GNOME 51 came up on the NVIDIA path at 1920x1080@120 without changes to the driver; SELinux stays enforcing, no denials seen.
+- Found on the way, now in the scripts: a text-mode install boots to a console unless told otherwise; installing `dkms` upgraded `libzstd` but not `zstd`, which then refuses to run and breaks `dracut`; files copied from `/tmp` need `restorecon`.
+- The guest tools now do a trial build of the driver before changing anything, on every distro, and refuse an untested host driver without `FORCE=1`. A kernel update inside the guest has not been tried yet.
+- Mutter logs "Couldn't find suitable cursor plane format" and draws the pointer into the frame (milestone 6).
+- **An idle desktop showed nothing to a new viewer: fixed** (patch 0009). Frames were only sent when the guest drew one, and an idle GNOME draws none; the other desktops hid it with a blinking cursor or a clock with seconds. The backend now keeps the last frame and sends it after the viewer's HELLO.
+- Mutter doesn't let programs take screenshots, so `desklab shot` saves a frame on the host there.
+- **"no free hold slot" on Pop: fixed** (patch 0010). When a program exited while the viewer showed its buffer, the backend kept the later RELEASE to itself; the guest's display lost one of four slots and stalled 100 ms. Per 1000 flips on Pop: 15 watchdog stalls before, 0 after.
+- **GNOME often runs at half rate** (`wlsync` fullscreen, ITER=400, windowed viewer): it settles at either about 120 or about 55-60 fps, and can switch by itself. With `kms_host_vblank=0` it ran at 85-120 fps, with our host-based flip times mostly at 55. Likely cause, not proven: the flip event names the right vblank but arrives so late in the refresh that Mutter plans for the one after. Milestone 6. (A KDE install was running at the same time, so the exact numbers are rough.)
+
+## Fedora 45 KDE, first run of KWin as a guest (2026-12-23)
+- `scripts/fedora-install.sh kde` from an empty disk to a ready guest in one command. Plasma 6.8 came up at 1920x1080@120 at the first start.
+- The first-run setup (`plasma-setup`) had to be skipped with `/etc/plasma-setup-done`; the login manager is `plasmalogin`, not SDDM.
+- **Half rate, as on GNOME:** 150-154 frames after each viewer restart, where 300 would be the full rate.
+
+## Fedora kernel update, and what it showed (2026-12-23)
+- Tested on throwaway copies, `dnf upgrade 'kernel*'` from 7.2.11 to 7.3.10, about 1 minute:
+  - normal (GNOME): DKMS built our module for the new kernel, the guest rebooted into it on the NVIDIA path, frames correct;
+  - with our driver's source broken on purpose (KDE): the build failed, `/etc/kernel/install.d/99-zz-desklab.install` kept 7.2.11 as the default, and the guest rebooted into it with a working desktop.
+- The first Fedora disks had pulled in half of kernel 7.3.10 through `kernel-devel`. The guest tools now install `kernel-devel-matched` for the running kernel, and a fresh install has one kernel.
+- **After a guest reboot the desktop offered only 60 Hz** (patch 0011). The viewer says its refresh once, when it connects; the backend now remembers it and repeats it when the guest's driver asks for the host's proc files, which it does once per start. (A first version hung it on the relay thread's start; that thread outlives a guest reboot.) The reboot check had missed it, and now compares the mode before and after.
+- **A reinstalled guest refused SSH:** the old install's host key was still in `build/run/<guest>/known_hosts`. The install scripts now remove it, and the old UEFI settings.

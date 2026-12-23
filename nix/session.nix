@@ -17,7 +17,7 @@
       fi
     '';
     fonts.packages = with pkgs; [ dejavu_fonts font-awesome ];
-    # python3 and curl: scripts/tabs-chrome.sh.
+    # python3 and curl: the tab-switch check (cli/checks.py).
     environment.systemPackages = with pkgs; [ kitty wofi grim chromium curl python3 ];
   };
 }

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_registry, wl_seat, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_seat, wl_surface};
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
@@ -165,6 +165,7 @@ struct State {
     // zwp_linux_buffer_params_v1.create's answer: the buffer, or None if it failed
     created: Option<Option<wl_buffer::WlBuffer>>,
     input: input::Input,
+    output_mhz: i32, // the fastest output's current refresh, 0 until known
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -173,6 +174,16 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 }
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_surface::WlSurface);
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(st: &mut Self, _: &wl_output::WlOutput, ev: wl_output::Event, _: &(),
+             _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_output::Event::Mode { flags: WEnum::Value(f), refresh, .. } = ev {
+            if f.contains(wl_output::Mode::Current) {
+                st.output_mhz = st.output_mhz.max(refresh);
+            }
+        }
+    }
+}
 delegate_noop!(State: ignore zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
 /// Buffer id of a wl_buffer, set once `create` answers (u32::MAX until then).
 type BufId = Arc<AtomicU32>;
@@ -412,7 +423,14 @@ fn main() {
         presented: Vec::new(),
         created: None,
         input,
+        output_mhz: 0,
     };
+    // The window is on no output before its first frame, so guess the fastest; the
+    // presentation feedback corrects it.
+    for g in globals.contents().clone_list().iter().filter(|g| g.interface == "wl_output") {
+        globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, g.version.min(2), &qh, ());
+    }
+    queue.roundtrip(&mut st).expect("viewer: roundtrip");
 
     let surface = compositor.create_surface(&qh, ());
     let _fb = dmabuf.get_surface_feedback(&surface, &qh, ());
@@ -453,6 +471,14 @@ fn main() {
     });
     let sfd = sock.as_raw_fd();
     send(sfd, &proto::hello(&st.feedback.formats)).expect("send HELLO");
+    // What the producer was told the output's refresh is, and how many frames in a row
+    // have said otherwise (the window moved to another output, or its mode changed).
+    let mut told_ns = if st.output_mhz > 0 { (1e12 / st.output_mhz as f64).round() as u32 } else { 0 };
+    let mut differs = 0u32;
+    if told_ns != 0 {
+        println!("viewer: output refresh {:.3} Hz", 1e9 / told_ns as f64);
+        send(sfd, &proto::output(told_ns)).expect("send OUTPUT");
+    }
 
     let mut log = log_path.map(|p| {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&p).expect("viewer: create log"));
@@ -550,6 +576,13 @@ fn main() {
                 r.refresh_ns = refresh;
                 if refresh > 0 {
                     refresh_ns = refresh;
+                    // Over 0.5 % off, for 10 frames running.
+                    differs = if refresh.abs_diff(told_ns) > told_ns / 200 { differs + 1 } else { 0 };
+                    if differs >= 10 && !eof {
+                        (told_ns, differs) = (refresh, 0);
+                        println!("viewer: output refresh now {:.3} Hz", 1e9 / refresh as f64);
+                        let _ = send(sfd, &proto::output(refresh));
+                    }
                 }
                 // Paced: the next frame should land k vblanks after this one,
                 // so ask for it just after the vblank in between.

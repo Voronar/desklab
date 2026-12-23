@@ -1,0 +1,24 @@
+# Failures we know about: reported as "known", so that a new one stands out. A known failure
+# that starts passing is reported too; then delete its entry here.
+# `guest` is optional; `tests` names the unit tests or log messages that may fail inside one
+# check, anything else still counts as a failure; `sometimes` is for those that come and go.
+
+[[known]]
+check = "backend-units"
+tests = [
+  "nvidia::tests::tests::closing_the_fd_releases_its_mapping_without_any_unmap",
+  "nvidia::tests::tests::maps_turing_usermode_aperture_for_real",
+  "nvidia::tests::tests::repeated_map_unmap_does_not_exhaust_the_zone",
+]
+why = "They need a GPU mapping window that the test setup doesn't provide (\"no SHM offset\"); same failures before our later patches."
+
+[[known]]
+check = "mode"
+guest = "pop"
+why = "COSMIC restores the 60 Hz it saved before the guest had a 120 Hz mode (milestone 6)."
+
+[[known]]
+check = "logs"
+tests = ["backend: event_vq full"]
+sometimes = true
+why = "Events under pressure (milestone 5). Seen once on pop, at a session's start after a reboot; the picture stayed correct."

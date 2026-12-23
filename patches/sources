@@ -1,0 +1,4 @@
+# name url revision — read by scripts/sources.sh; patches/<name>/*.patch go on top, in order.
+virtio-nvgpu https://github.com/nestrilabs/virtio-nvgpu.git 90b3ce40a976732b081e0fd273104ff4f506d3b2
+qemu https://gitlab.com/qemu-project/qemu.git e3245deb0de0f44ac2b779cda2ff21fb0f1b0e49
+nesbox https://github.com/nestrilabs/nesbox.git eb915b01c2e5e10eb05ae0fb584637f5ccc42fe1

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# ssh into the desklab guest (forwarded on 127.0.0.1:2222)
+# ssh into a guest: with VM=<name> the same as `desklab ssh <name>`; without it, into an
+# installer or a guest started by one of the older scripts (127.0.0.1:2222).
 # Env: GUSER=user  KNOWN=<known_hosts file> (default build/ssh/known_hosts; one per VM,
 #      since every guest answers on the same port with its own host key)
 root=$(cd "$(dirname "$0")/.." && pwd)
-exec ssh -p 2222 -i "$root/build/ssh/desklab_ed25519" -o UserKnownHostsFile="${KNOWN:-$root/build/ssh/known_hosts}" -o StrictHostKeyChecking=accept-new \
+[ -z "${VM:-}" ] || exec "$root/desklab" ssh "$VM" "$@"
+exec ssh -p "${SSH_PORT:-2222}" -i "$root/build/ssh/desklab_ed25519" -o UserKnownHostsFile="${KNOWN:-$root/build/ssh/known_hosts}" -o StrictHostKeyChecking=accept-new \
   -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes -F /dev/null "${GUSER:-user}"@127.0.0.1 "$@"

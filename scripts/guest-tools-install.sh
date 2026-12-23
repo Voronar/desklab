@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Guest tools v0 (Exp 3): install virtio-nvgpu's guest side into a stock
-# guest (Pop!_OS 26.04, Arch) over SSH, the way VirtualBox Guest
+# guest (Pop!_OS 26.04, Fedora 45) over SSH, the way VirtualBox Guest
 # Additions would:
-#   - virtio_gpu_nv.ko (our patched tree, 0001-0007) built by DKMS for the guest's kernel
+#   - virtio_gpu_nv.ko (our patched tree) built by DKMS for the guest's kernel
 #   - the HOST's NVIDIA userspace (it must match the host driver, not the guest's
 #     distro packages) in /opt/desklab/nvidia, registered system-wide
 #   - the distro's NVIDIA kernel modules kept from loading (they would claim
 #     char major 195 / /dev/nvidiactl), its NVIDIA userspace removed
-# The guest must be running (e.g. scripts/run-control-vm.sh safe <disk>) with SSH
-# on 127.0.0.1:2222 and passwordless sudo for its user.
+# The guest must be running with passwordless sudo for its user: `VM=<name>` for one
+# started by `desklab up`, or without it one on port 2222 (scripts/run-control-vm.sh safe <disk>).
 #   STAGE=<dir>  host userspace from `nvgpu-userspace --stage` (default build/exp4/nvidia-stage)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,6 +16,8 @@ stage=${STAGE:-$root/build/exp4/nvidia-stage}
 gssh=$root/scripts/gssh
 ver=$(ls "$stage/lib" | sed -n 's/^libnvidia-glcore\.so\.//p')
 [ -n "$ver" ] || { echo "no NVIDIA userspace in $stage" >&2; exit 1; }
+[ "$ver" = 595.112.07 ] || [ -n "${FORCE:-}" ] || {
+  echo "tested only with the host driver 595.112.07, this is $ver (FORCE=1 to try)" >&2; exit 1; }
 $gssh 'sudo -n true' 2>/dev/null || {
   echo "the guest user needs passwordless sudo (in the guest:" >&2
   echo "  echo 'user ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/90-desklab)" >&2

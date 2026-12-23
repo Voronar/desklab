@@ -1,0 +1,110 @@
+desklab 0.1: tell a rebooted guest the host output's refresh again
+
+The viewer sends OUTPUT once, when it connects. A guest that rebooted under an
+open viewer never heard it and offered 60 Hz only. The driver asks for the proc
+files once per start, so that request is the moment to repeat it.
+Applies after 0001-0010.
+
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -113,6 +113,9 @@
+     current: Option<Current>,
+     /// The current viewer has been sent a frame.
+     shown: bool,
++    /// The viewer's output refresh, for a guest that starts after it was said.
++    output_ns: Option<u32>,
++    guest_started: bool,
+     pub stats: PresentStats,
+ }
+ 
+@@ -207,10 +210,24 @@
+                               refresh_ns: 0, flags: PRESENT_EVENT_VIEWER_GONE });
+     }
+ 
++    /// The guest's driver has (re)started. The viewer describes its output only
++    /// when it connects, so the next `pump` tells this guest again.
++    pub fn guest_started(&mut self) {
++        self.guest_started = true;
++    }
++
++    fn output_event(&self) -> Option<GuestEvent> {
++        self.output_ns.map(|ns| GuestEvent { kind: PRESENT_EVENT_OUTPUT, buffer_id: 0, seq: 0,
++                                             t_host_ns: now_ns(), refresh_ns: ns, flags: 0 })
++    }
++
+     /// Accept a waiting viewer and drain what the current one sent, as guest
+     /// events. Never blocks.
+     pub fn pump(&mut self) -> Vec<GuestEvent> {
+         let mut out = Vec::new();
++        if std::mem::take(&mut self.guest_started) {
++            out.extend(self.output_event());
++        }
+         self.accept();
+         let Some(v) = self.viewer.as_ref().map(|v| v.as_raw_fd()) else { return out };
+         let mut buf = [0u8; 8192];
+@@ -266,8 +283,8 @@
+                 DLP_OUTPUT if b.len() >= 16 => {
+                     let ns = get32(b, 8);
+                     log::info!("present: viewer's output refreshes every {ns} ns");
+-                    out.push(GuestEvent { kind: PRESENT_EVENT_OUTPUT, buffer_id: 0, seq: 0,
+-                                          t_host_ns: now_ns(), refresh_ns: ns, flags: 0 });
++                    self.output_ns = Some(ns);
++                    out.extend(self.output_event());
+                 }
+                 _ => {}
+             }
+@@ -403,6 +420,8 @@
+             doomed: HashSet::new(),
+             current: None,
+             shown: false,
++            output_ns: None,
++            guest_started: false,
+             stats: PresentStats::default(),
+         };
+         Ok(Self { link: Arc::new(Mutex::new(link)), buffers: HashMap::new(), next_id: 0 })
+@@ -564,6 +583,28 @@
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    #[test]
++    fn a_restarted_guest_can_be_told_the_output_again() {
++        let (path, p, _) = presenter("output");
++        let link = p.link();
++        link.lock().unwrap().guest_started();
++        assert_eq!(link.lock().unwrap().pump(), []); // no viewer has said anything yet
++        let v = viewer(&path);
++        hello(&v);
++        let mut m = msg(DLP_OUTPUT);
++        put32(&mut m, 8_333_333);
++        put32(&mut m, 0);
++        let m = finish(m);
++        unsafe { libc::send(v.as_raw_fd(), m.as_ptr() as *const _, m.len(), 0) };
++        let said = link.lock().unwrap().pump();
++        assert_eq!((said[0].kind, said[0].refresh_ns), (PRESENT_EVENT_OUTPUT, 8_333_333));
++        assert_eq!(link.lock().unwrap().pump(), []);
++        link.lock().unwrap().guest_started();
++        let again = link.lock().unwrap().pump();
++        assert_eq!((again.len(), again[0].kind, again[0].refresh_ns), (1, PRESENT_EVENT_OUTPUT, 8_333_333));
++        let _ = std::fs::remove_file(&path);
++    }
++
+     #[test]
+     fn a_new_viewer_gets_the_current_frame() {
+         let (path, mut p, req) = presenter("current");
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -941,7 +941,13 @@
+             MsgType::Ioctl => self.handle_ioctl(0, payload, resp_buf),
+             MsgType::Mmap => self.handle_mmap(payload, resp_buf),
+             MsgType::Munmap => self.handle_munmap(payload, resp_buf),
+-            MsgType::GetProcFiles => self.handle_get_files(FileTree::Proc, resp_buf),
++            MsgType::GetProcFiles => {
++                // desklab: the driver asks once, each time it starts.
++                if let Some(link) = self.present_link() {
++                    link.lock().unwrap().guest_started();
++                }
++                self.handle_get_files(FileTree::Proc, resp_buf)
++            }
+             MsgType::GetSysFiles => self.handle_get_files(FileTree::Sys, resp_buf),
+             MsgType::Present => self.handle_present(payload, resp_buf),
+             MsgType::Fence => self.handle_fence(payload, resp_buf),

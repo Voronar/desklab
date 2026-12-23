@@ -1,0 +1,5 @@
+# Experiments with compositors and shells. Its desktops are nix/desktops/*.nix
+# (`desklab switch nixos <desktop>`); there is nothing to reset, the config is the state.
+disk = "nixos.qcow2"
+port = 2201
+nixos = true

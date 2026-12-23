@@ -1,0 +1,5 @@
+# name file url sha256 — read by scripts/images.sh; the unmodified installers, saved in bin/.
+# The checksums are the ones the projects publish.
+fedora Fedora-Everything-netinst-x86_64-45-1.4.iso https://download.fedoraproject.org/pub/fedora/linux/releases/45/Everything/x86_64/iso/Fedora-Everything-netinst-x86_64-45-1.4.iso 42abc36792f91575b2f541db19110cc661864819031e57cd5f5c9ec764ebbddf
+nixos nixos-minimal-26.11.3221.1fbe61b5b277-x86_64-linux.iso https://releases.nixos.org/nixos/26.11/nixos-26.11.3221.1fbe61b5b277/nixos-minimal-26.11.3221.1fbe61b5b277-x86_64-linux.iso a7f6ac0e498c54217e32f2f7a661a1eb5ee4722e907c45942a7832a8712a95ac
+pop pop-os_26.04_amd64_nvidia_9.iso https://iso.pop-os.org/26.04/amd64/nvidia/9/pop-os_26.04_amd64_nvidia_9.iso 2c528d7ba2fdad3b1836b90fefc737a0299f814c1d3dc566937264973cf8f292

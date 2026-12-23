@@ -1,0 +1,431 @@
+desklab Exp 4 task 8: the host display's refresh and vblanks in the guest
+
+The viewer's OUTPUT message becomes a present event (kind 4): the connector
+prefers a mode at that refresh. Flip events carry the last host vblank before
+they complete, on the guest's clock, and a sequence that counts refreshes.
+Applies after 0001-0007.
+
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -25,7 +25,7 @@
+ use std::sync::{Arc, Mutex};
+ 
+ use protocol::messages::{
+-    PresentPlane, PresentReq, PRESENT_EVENT_FRAME_DONE, PRESENT_EVENT_PRESENTED, PRESENT_EVENT_RELEASE,
++    PresentPlane, PresentReq, PRESENT_EVENT_FRAME_DONE, PRESENT_EVENT_OUTPUT, PRESENT_EVENT_PRESENTED, PRESENT_EVENT_RELEASE,
+     PRESENT_EVENT_VIEWER_GONE, PRESENT_MAX_PLANES,
+ };
+ 
+@@ -34,6 +34,7 @@
+ const DLP_FRAME_DONE: u32 = 2;
+ const DLP_RELEASE: u32 = 3;
+ const DLP_PRESENTED: u32 = 4;
++const DLP_OUTPUT: u32 = 5;
+ const DLP_IMPORT: u32 = 0x81;
+ const DLP_PRESENT: u32 = 0x82;
+ const DLP_DESTROY: u32 = 0x83;
+@@ -229,6 +230,12 @@
+                                           t_host_ns: get64(b, 16), refresh_ns: get32(b, 24),
+                                           flags: get32(b, 28) });
+                 }
++                DLP_OUTPUT if b.len() >= 16 => {
++                    let ns = get32(b, 8);
++                    log::info!("present: viewer's output refreshes every {ns} ns");
++                    out.push(GuestEvent { kind: PRESENT_EVENT_OUTPUT, buffer_id: 0, seq: 0,
++                                          t_host_ns: now_ns(), refresh_ns: ns, flags: 0 });
++                }
+                 _ => {}
+             }
+         }
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -220,7 +220,8 @@
+ /*
+  * Event-queue message (protocol PresentEventMsg). Kinds: 1 FRAME_DONE (the
+  * viewer wants a frame), 2 RELEASE (buffer_id is free to render into),
+- * 3 PRESENTED (frame seq was shown at t_host_ns, or discarded).
++ * 3 PRESENTED (frame seq was shown at t_host_ns, or discarded), 4 OUTPUT
++ * (the host output's refresh interval; not tied to a frame).
+  */
+ struct nvgpu_present_event {
+   struct nvgpu_msg_hdr hdr;
+@@ -658,6 +659,7 @@
+ struct nvgpu_present_event;
+ static void nvgpu_kms_event(struct nvgpu_kms *kms,
+                             const struct nvgpu_present_event *m);
++static void nvgpu_kms_hotplug(struct nvgpu_kms *kms);
+ 
+ struct nvgpu_dri_dev {
+   char name[32];
+@@ -676,6 +678,7 @@
+   struct drm_device *drm;
+   /* desklab (Exp 4): the virtual display output on this device, or NULL. */
+   struct nvgpu_kms *kms;
++  bool kms_live; /* under present_lock: hotplugs may be queued */
+   bool registered;
+   u32 index;
+   struct nvgpu_device *dev;
+@@ -806,6 +809,7 @@
+   spinlock_t present_lock;
+   struct drm_file *present_file;
+   struct nvgpu_kms *present_kms;
++  u32 host_refresh_ns; /* the viewer's output, 0 until it says */
+   struct nvgpu_event_buf *event_bufs; /* defined with the event queue below */
+ 
+   /* desklab (Exp 4 fences): id -> struct nvgpu_fence still pending on the
+@@ -1772,6 +1776,19 @@
+   spin_unlock_irqrestore(&dev->fds_lock, flags);
+ }
+ 
++/* desklab: the viewer's output has this refresh interval. present_lock held. */
++static void nvgpu_present_output_locked(struct nvgpu_device *dev, u32 ns) {
++  int i;
++
++  /* 20 to 1000 Hz; anything else is not a display. */
++  if (ns < 1000000 || ns > 50000000 || ns == dev->host_refresh_ns)
++    return;
++  WRITE_ONCE(dev->host_refresh_ns, ns);
++  for (i = 0; i < dev->num_dri_devs; i++)
++    if (dev->dri_devs[i].kms_live)
++      nvgpu_kms_hotplug(dev->dri_devs[i].kms);
++}
++
+ /*
+  * desklab: hand a present event to the file that presented last, as a DRM
+  * event its read() returns. Runs in the queue callback, so atomic. An event
+@@ -1786,6 +1803,10 @@
+   int ret;
+ 
+   spin_lock_irqsave(&dev->present_lock, flags);
++  if (le32_to_cpu(m->kind) == 4) {
++    nvgpu_present_output_locked(dev, le32_to_cpu(m->refresh_ns));
++    goto out;
++  }
+   if (dev->present_kms) {
+     nvgpu_kms_event(dev->present_kms, m);
+     goto out;
+@@ -5424,10 +5445,19 @@
+  * timer at the mode's refresh completes flips. A watchdog completes a flip
+  * the host never answers, so a lost event costs one frame, not a hang.
+  *
+- * Not here (spike): vblank counters and timestamps (flip events carry the
+- * guest time they were sent), cursor plane, dumb buffers, gamma, hotplug, and
+- * in-fences beyond what drm_atomic_helper_commit already does (it waits for
+- * IN_FENCE_FD before the commit tail runs).
++ * Flip events carry the host display's vblanks. A flip completes about two
++ * refreshes before its frame is on the panel, because waiting for that would
++ * leave one frame in flight and cut the rate. So the event's time is the host
++ * vblank before the completion, not the frame's own: evenly spaced, in step
++ * with the panel, never in the future by more than a refresh, and short of the
++ * true presentation time by a near-constant latency, as on a slow monitor.
++ *
++ * The connector offers a mode at the host output's refresh (OUTPUT event) and
++ * prefers it; a change is a hotplug event.
++ *
++ * Not here (spike): vblank interrupts (WAIT_VBLANK), cursor plane, dumb
++ * buffers, gamma, and in-fences beyond what drm_atomic_helper_commit already
++ * does (it waits for IN_FENCE_FD before the commit tail runs).
+  */
+ static int nvgpu_kms_enable = 1;
+ module_param_named(kms, nvgpu_kms_enable, int, 0444);
+@@ -5437,6 +5467,18 @@
+ module_param_named(kms_height, nvgpu_kms_height, int, 0444);
+ static int nvgpu_kms_watchdog_ms = 100;
+ module_param_named(kms_watchdog_ms, nvgpu_kms_watchdog_ms, int, 0644);
++static int nvgpu_kms_hz;
++module_param_named(kms_hz, nvgpu_kms_hz, int, 0444);
++MODULE_PARM_DESC(kms_hz, "desklab: preferred mode's refresh in Hz (default 0: the host output's)");
++static int nvgpu_kms_host_vblank = 1;
++module_param_named(kms_host_vblank, nvgpu_kms_host_vblank, int, 0644);
++MODULE_PARM_DESC(kms_host_vblank, "desklab: flip events carry host vblank times (default 1; 0: the time they are sent)");
++/* egl-wayland2 1.0.2 holds a frame until just before the vblank after the last
++ * event's, and some then miss the host's. A lag of 1 or 2 ends the hold early,
++ * but frames then read as shown before they were committed. */
++static int nvgpu_kms_lag;
++module_param_named(kms_lag, nvgpu_kms_lag, int, 0644);
++MODULE_PARM_DESC(kms_lag, "desklab: flip events name the host vblank this many refreshes before the latest (0-4, default 0)");
+ 
+ #define NVGPU_KMS_HELD 4
+ 
+@@ -5469,11 +5511,24 @@
+   u64 tick_ns;          /* no viewer: the refresh grid's last tick */
+   struct hrtimer timer; /* no viewer: the refresh tick; else the watchdog */
+   struct work_struct put_work;
++  struct work_struct hotplug_work;
++
++  /* Host to guest CLOCK_MONOTONIC: the least (arrival - host time) seen in
++   * this window and the one before, so a late event does not count. */
++  s64 clk_min, clk_min_prev;
++  u64 clk_window; /* guest time the window began, 0 before the first sample */
++  /* The host's vblank grid, on the guest's clock. */
++  u64 vbl_base;   /* the last PRESENTED */
++  u32 vbl_per;    /* its refresh interval; 0 when unknown */
++  /* What the last flip event said. */
++  u64 stamp_ns;
++  u32 stamp_seq;
+ 
+   /* Counters, logged every 1000 flips and when the CRTC goes off. */
+   u64 n_flips, n_presents, n_same_fb, n_host_done, n_timer_done, n_watchdog;
+   u64 n_present_err, n_frame_done, n_release, n_presented, n_gone;
+   u64 n_cpu_mapped; /* flips of a buffer ever placed in the window (a copy path) */
++  u64 n_stamp_host, n_stamp_guest; /* flip events on the host's grid, or not */
+ };
+ 
+ static struct nvgpu_kms *nvgpu_kms_from_crtc(struct drm_crtc *crtc) {
+@@ -5485,25 +5540,107 @@
+            "desklab kms (%s): %llu flips, %llu presents, %llu same-fb; done by "
+            "host %llu, timer %llu, watchdog %llu; present errors %llu; events "
+            "frame_done %llu release %llu presented %llu viewer_gone %llu; "
+-           "cpu-mapped scanout %llu\n",
++           "cpu-mapped scanout %llu; stamps host %llu guest %llu\n",
+            why, kms->n_flips, kms->n_presents, kms->n_same_fb,
+            kms->n_host_done, kms->n_timer_done, kms->n_watchdog,
+            kms->n_present_err, kms->n_frame_done, kms->n_release,
+-           kms->n_presented, kms->n_gone, kms->n_cpu_mapped);
++           kms->n_presented, kms->n_gone, kms->n_cpu_mapped,
++           kms->n_stamp_host, kms->n_stamp_guest);
+ }
+ 
+-/* Send a flip-done event now. Any context; kms->lock held or not needed. */
+-static void nvgpu_kms_send(struct nvgpu_kms *kms,
+-                           struct drm_pending_vblank_event *e) {
++/* An event sent at host time `t_host` arrived now. kms->lock held. */
++static void nvgpu_kms_clock_locked(struct nvgpu_kms *kms, u64 t_host) {
++  u64 now = ktime_get_ns();
++  s64 d = (s64)(now - t_host);
++
++  if (!t_host)
++    return;
++  if (!kms->clk_window || now - kms->clk_window > 4 * NSEC_PER_SEC) {
++    kms->clk_min = kms->clk_min_prev = d;
++    kms->clk_window = now;
++  } else if (now - kms->clk_window > 2 * NSEC_PER_SEC) {
++    kms->clk_min_prev = kms->clk_min;
++    kms->clk_min = d;
++    kms->clk_window = now;
++  } else if (d < kms->clk_min) {
++    kms->clk_min = d;
++  }
++}
++
++/*
++ * The time and sequence for a flip event sent now. `flip`: a new frame, which
++ * takes a vblank of its own even if two complete within one; else (nothing
++ * new was shown) the last vblank may repeat. kms->lock held.
++ */
++static u64 nvgpu_kms_stamp_locked(struct nvgpu_kms *kms, bool flip) {
++  u64 now = ktime_get_ns(), t = now, last = kms->stamp_ns, rem;
++  u64 base = kms->vbl_base;
++  u32 per = kms->vbl_per;
++
++  /* The grid is extrapolated for a while; then its phase is a guess. */
++  if (READ_ONCE(nvgpu_kms_host_vblank) && per &&
++      (s64)(now - kms->vbl_base) < 5 * (s64)NSEC_PER_SEC) {
++    if (now >= base) {
++      div64_u64_rem(now - base, per, &rem);
++      t = now - rem;
++    } else {
++      div64_u64_rem(base - now, per, &rem);
++      t = rem ? now + rem - per : now;
++    }
++    /* `last` is on the grid too, give or take the clock estimate. */
++    if (flip && last && t < last + per / 2)
++      t += roundup_u64(last + per / 2 - t, per);
++    kms->n_stamp_host++;
++  } else {
++    per = per ?: 16666667;
++    kms->n_stamp_guest++;
++  }
++  if (t < last)
++    t = last;
++  if (flip)
++    kms->stamp_seq += last ? max_t(u64, 1, div_u64(t - last + per / 2, per)) : 1;
++  else if (last)
++    kms->stamp_seq += div_u64(t - last + per / 2, per);
++  kms->stamp_ns = t;
++  return t - (u64)clamp(READ_ONCE(nvgpu_kms_lag), 0, 4) * per;
++}
++
++/* Send a flip-done event now: drm_crtc_send_vblank_event() with our own time
++ * and sequence, which it takes only from a vblank interrupt. kms->lock held. */
++static void nvgpu_kms_send_locked(struct nvgpu_kms *kms,
++                                  struct drm_pending_vblank_event *e, bool flip) {
+   unsigned long flags;
++  struct timespec64 tv;
++  u64 t;
+ 
+   if (!e)
+     return;
++  t = nvgpu_kms_stamp_locked(kms, flip);
++  tv = ns_to_timespec64(t);
+   spin_lock_irqsave(&kms->drm->event_lock, flags);
+-  drm_crtc_send_vblank_event(&kms->crtc, e);
++  e->pipe = drm_crtc_index(&kms->crtc);
++  if (e->event.base.type == DRM_EVENT_CRTC_SEQUENCE) {
++    e->event.seq.sequence = kms->stamp_seq;
++    e->event.seq.time_ns = t;
++  } else {
++    e->event.vbl.sequence = kms->stamp_seq;
++    e->event.vbl.tv_sec = tv.tv_sec;
++    e->event.vbl.tv_usec = tv.tv_nsec / 1000;
++  }
++  drm_send_event_timestamp_locked(kms->drm, &e->base, ns_to_ktime(t));
+   spin_unlock_irqrestore(&kms->drm->event_lock, flags);
+ }
+ 
++/* The same without the lock, for a commit that showed nothing new. */
++static void nvgpu_kms_send(struct nvgpu_kms *kms,
++                           struct drm_pending_vblank_event *e) {
++  unsigned long flags;
++
++  spin_lock_irqsave(&kms->lock, flags);
++  nvgpu_kms_send_locked(kms, e, false);
++  spin_unlock_irqrestore(&kms->lock, flags);
++}
++
+ static bool nvgpu_kms_released_locked(struct nvgpu_kms *kms, u32 id) {
+   int i;
+ 
+@@ -5527,7 +5664,7 @@
+   kms->event = NULL;
+   kms->n_host_done++;
+   hrtimer_try_to_cancel(&kms->timer);
+-  nvgpu_kms_send(kms, e);
++  nvgpu_kms_send_locked(kms, e, true);
+ }
+ 
+ /* Drop our references on framebuffers the host has released. */
+@@ -5568,6 +5705,9 @@
+   case 1: /* FRAME_DONE */
+     kms->n_frame_done++;
+     kms->frame_done_count++;
++    /* The viewer stamps it as it sends it. */
++    if (!(evflags & 0x1000))
++      nvgpu_kms_clock_locked(kms, le64_to_cpu(m->t_host_ns));
+     break;
+   case 2: /* RELEASE */
+     kms->n_release++;
+@@ -5579,6 +5719,12 @@
+     break;
+   case 3: /* PRESENTED */
+     kms->n_presented++;
++    /* Shown, and at a vblank (dlp flag VSYNC). */
++    if (m->t_host_ns && m->refresh_ns && (evflags & 0x1) && kms->clk_window) {
++      kms->vbl_base = le64_to_cpu(m->t_host_ns) +
++                      min(kms->clk_min, kms->clk_min_prev);
++      kms->vbl_per = le32_to_cpu(m->refresh_ns);
++    }
+     break;
+   }
+   if (!kms->viewer && kms->event) {
+@@ -5588,7 +5734,7 @@
+     kms->event = NULL;
+     kms->n_host_done++;
+     hrtimer_try_to_cancel(&kms->timer);
+-    nvgpu_kms_send(kms, e);
++    nvgpu_kms_send_locked(kms, e, true);
+   }
+   nvgpu_kms_try_complete_locked(kms);
+   spin_unlock_irqrestore(&kms->lock, flags);
+@@ -5610,8 +5756,8 @@
+     else
+       kms->n_timer_done++;
+   }
++  nvgpu_kms_send_locked(kms, e, true);
+   spin_unlock_irqrestore(&kms->lock, flags);
+-  nvgpu_kms_send(kms, e);
+   return HRTIMER_NORESTART;
+ }
+ 
+@@ -5816,11 +5962,36 @@
+     .destroy = drm_encoder_cleanup,
+ };
+ 
++static void nvgpu_kms_hotplug_work(struct work_struct *w) {
++  struct nvgpu_kms *kms = container_of(w, struct nvgpu_kms, hotplug_work);
++
++  drm_kms_helper_connector_hotplug_event(&kms->connector);
++}
++
++static void nvgpu_kms_hotplug(struct nvgpu_kms *kms) {
++  schedule_work(&kms->hotplug_work);
++}
++
+ static int nvgpu_kms_get_modes(struct drm_connector *connector) {
++  struct nvgpu_kms *kms = container_of(connector, struct nvgpu_kms, connector);
++  u32 ns = nvgpu_kms_hz > 0 ? NSEC_PER_SEC / nvgpu_kms_hz
++                            : READ_ONCE(kms->dri->dev->host_refresh_ns);
+   int n = drm_add_modes_noedid(connector, 3840, 2160);
++  struct drm_display_mode *m = NULL;
+ 
+-  drm_set_preferred_mode(connector, nvgpu_kms_width, nvgpu_kms_height);
+-  return n;
++  /* The standard list has 60 Hz already. */
++  if (ns && abs((int)ns - 16666667) > 50000)
++    m = drm_cvt_mode(connector->dev, nvgpu_kms_width, nvgpu_kms_height,
++                     DIV_ROUND_CLOSEST(NSEC_PER_SEC, ns), true, false, false);
++  if (!m) {
++    drm_set_preferred_mode(connector, nvgpu_kms_width, nvgpu_kms_height);
++    return n;
++  }
++  /* CVT rounds the pixel clock; give it the exact refresh (kHz). */
++  m->clock = DIV_ROUND_CLOSEST_ULL((u64)m->htotal * m->vtotal * 1000000, ns);
++  m->type |= DRM_MODE_TYPE_PREFERRED;
++  drm_mode_probed_add(connector, m);
++  return n + 1;
+ }
+ 
+ static const struct drm_connector_helper_funcs nvgpu_kms_connector_helper_funcs = {
+@@ -5883,6 +6054,7 @@
+   hrtimer_setup(&kms->timer, nvgpu_kms_timer, CLOCK_MONOTONIC,
+                 HRTIMER_MODE_REL);
+   INIT_WORK(&kms->put_work, nvgpu_kms_put_work);
++  INIT_WORK(&kms->hotplug_work, nvgpu_kms_hotplug_work);
+ 
+   ret = drmm_mode_config_init(drm);
+   if (ret)
+@@ -5958,7 +6130,9 @@
+   spin_lock_irqsave(&dev->present_lock, flags);
+   if (dev->present_kms == kms)
+     dev->present_kms = NULL;
++  dri->kms_live = false;
+   spin_unlock_irqrestore(&dev->present_lock, flags);
++  cancel_work_sync(&kms->hotplug_work);
+   drm_atomic_helper_shutdown(dri->drm);
+   hrtimer_cancel(&kms->timer);
+   cancel_work_sync(&kms->put_work);
+@@ -6234,6 +6408,13 @@
+ 
+     dri->drm = drm;
+     dri->registered = true;
++    if (dri->kms) {
++      unsigned long pflags;
++
++      spin_lock_irqsave(&dev->present_lock, pflags);
++      dri->kms_live = true;
++      spin_unlock_irqrestore(&dev->present_lock, pflags);
++    }
+     dev_info(&dev->vdev->dev,
+              "virtio-gpu-nv: registered render node for %s, host (%u:%u) "
+              "gpu_id=0x%x\n",
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -368,6 +368,9 @@
+ pub const PRESENT_EVENT_FRAME_DONE: u32 = 1;
+ pub const PRESENT_EVENT_RELEASE: u32 = 2;
+ pub const PRESENT_EVENT_PRESENTED: u32 = 3;
++/// The host output's refresh interval (`refresh_ns`), when the viewer connects
++/// and when it changes. Not tied to a frame.
++pub const PRESENT_EVENT_OUTPUT: u32 = 4;
+ /// `PresentEventMsg::flags` on a RELEASE: the viewer went away, so every
+ /// buffer it held is released at once.
+ pub const PRESENT_EVENT_VIEWER_GONE: u32 = 1 << 12;
+@@ -386,7 +389,7 @@
+     /// Host CLOCK_MONOTONIC: callback time (FRAME_DONE), presentation time
+     /// (PRESENTED, 0 if discarded), or when the backend got the release.
+     pub t_host_ns: u64,
+-    /// PRESENTED: the output's refresh interval, 0 if unknown.
++    /// PRESENTED, OUTPUT: the output's refresh interval, 0 if unknown.
+     pub refresh_ns: u32,
+     /// PRESENTED: the dlp presented flags. RELEASE: `PRESENT_EVENT_VIEWER_GONE`.
+     pub flags: u32,

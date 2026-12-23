@@ -1,0 +1,695 @@
+"""`desklab test`: what is checked, in which tier, and how results are kept.
+
+quick  no VM: sources, unit tests, message formats
+smoke  one guest: starts, right driver and mode, input, picture, clean shutdown
+full   smoke plus frame correctness, browser, viewer restart, guest reboot
+perf   frame rate and latency, guest and host back to back (only when asked for)
+
+Guests run on a throwaway overlay. A check is a function that returns a short detail string
+(or (detail, metrics)), and raises Failed. Nothing here blanks, locks or suspends the host.
+"""
+import concurrent.futures as cf
+import contextlib
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import tempfile
+import time
+import tomllib
+import zlib
+
+import vm
+from vm import BUILD, ROOT, SESSION, Error, Guest
+
+RESULTS = BUILD / "results/tests"
+TOOLS = {"dlp-check": BUILD / "exp2/dlp-check", "presenter": BUILD / "exp2/presenter",
+         "wlsync": BUILD / "exp4/wlsync"}
+
+
+class Failed(Exception):
+    def __init__(self, detail, tests=()):
+        super().__init__(detail)
+        self.tests = set(tests)
+
+
+def need(ok, detail):
+    if not ok:
+        raise Failed(detail)
+
+
+def sh(*args, timeout=300, cwd=ROOT, env=None):
+    return subprocess.run([str(a) for a in args], cwd=cwd, capture_output=True, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL, timeout=timeout, env=os.environ | (env or {}))
+
+
+# --- quick
+
+def q_sources():
+    p = sh(ROOT / "scripts/sources.sh", "check", "virtio-nvgpu", "qemu")
+    need(p.returncode == 0, (p.stderr or p.stdout).strip())
+    return p.stdout.strip().replace("\n", "; ")
+
+
+def _cargo(cwd, *args, extra=()):
+    env = {"CARGO_HOME": os.environ.get("CARGO_HOME", os.path.expanduser("~/.cache/cargo-desklab"))}
+    cmd = ("cargo", "test", "--locked", "--release", "--no-fail-fast", *args)
+    p = sh(*cmd, *extra, cwd=cwd, env=env, timeout=600)
+    if extra:
+        return None
+    out = p.stdout + p.stderr
+    passed = sum(int(n) for n in re.findall(r"^test result: .*?(\d+) passed", out, re.M))
+    failed = re.findall(r"^test (\S+) \.\.\. FAILED", out, re.M)
+    need(passed or failed, "no tests ran:\n" + out[-600:])
+    if failed or p.returncode:
+        raise Failed(f"{passed} passed, {len(failed)} failed: {', '.join(failed) or out[-300:]}", failed)
+    return f"{passed} passed"
+
+
+def q_backend(extra=()):
+    return _cargo(ROOT / "upstream/virtio-nvgpu", "--features", "vhost-user", "--target-dir", BUILD / "target", extra=extra)
+
+
+def q_viewer(extra=()):
+    return _cargo(ROOT / "viewer", "--target-dir", BUILD / "target-viewer", extra=extra)
+
+
+def q_formats():
+    """dlp.h against the constants and sizes in the viewer (proto.rs) and backend (present.rs)."""
+    with tempfile.TemporaryDirectory() as d:
+        p = sh("gcc", "-Wall", "-Werror", "-I", ROOT / "tools/present", "-o", f"{d}/layout", ROOT / "tests/dlp-layout.c")
+        need(p.returncode == 0, p.stderr)
+        c = {k: int(v) for k, v in (x.split() for x in sh(f"{d}/layout").stdout.splitlines())}
+    types = {k: v for k, v in c.items() if k.startswith("DLP_")}
+    sizes = {"dlp_hello": 16, "dlp_frame_done": 16, "dlp_release": 16, "dlp_presented": 32, "dlp_output": 16,
+             "dlp_import": 72, "dlp_present": 40, "dlp_destroy": 16}  # what both Rust sides write and require
+    bad = [f"{k} is {c['sizeof.' + k]} bytes, Rust has {v}" for k, v in sizes.items() if c["sizeof." + k] != v]
+    for path, prefix in (("viewer/src/proto.rs", ""), ("upstream/virtio-nvgpu/device/src/present.rs", "DLP_")):
+        rust = {k: int(v, 0) for k, v in
+                re.findall(r"^(?:pub )?const (\w+): u32 = (0x[0-9a-fA-F]+|\d+);", (ROOT / path).read_text(), re.M)}
+        for k, v in types.items():
+            r = rust.get(prefix + k.removeprefix("DLP_"))
+            if r != v:
+                bad.append(f"{k} is {v} in dlp.h, {r} in {path}")
+    need(not bad, "; ".join(bad))
+    return f"{len(types)} message types and {len(sizes)} layouts agree"
+
+
+def q_cli():
+    p = sh("python3", "-I", "-m", "unittest", "discover", "-s", ROOT / "tests", timeout=60)
+    n = re.search(r"Ran (\d+) test", p.stderr)
+    need(p.returncode == 0 and n, p.stderr[-600:])
+    return f"{n[1]} passed"
+
+
+QUICK = {"sources": q_sources, "backend-units": q_backend, "viewer-units": q_viewer,
+         "message-formats": q_formats, "cli-units": q_cli}
+
+
+# --- a guest under test
+
+def host_hz(g):
+    m = re.findall(r"output refresh ([\d.]+) Hz", g.log("viewer.log").read_text())
+    need(m, "the viewer never reported the host's refresh")
+    return round(float(m[-1]))
+
+
+def wait_desktop(g, timeout=40):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        p = g.ssh(SESSION + 'test -n "$WAYLAND_DISPLAY" && sudo dmesg | grep "desklab kms: on" | tail -1', check=False)
+        if "desklab kms: on" in p.stdout:
+            return p.stdout.strip()
+        time.sleep(1)
+    raise Failed(f"no desktop on the virtual display after {timeout} s")
+
+
+def desktop_mode(g):
+    line = wait_desktop(g)
+    m = re.search(r"on, (\d+x\d+@\d+)", line)
+    need(m, line)
+    return m[1]
+
+
+def g_desktop(g):
+    g.first_mode = desktop_mode(g)
+    time.sleep(3)  # panels and wallpaper
+    who = g.ssh("ps -u user -o comm= | grep -iE '^(\\.?hyprland|niri|cosmic-comp|gnome-shell|kwin_wayland)' | sort -u | head -3")
+    return who.stdout.strip().replace("\n", ", ") or "a desktop we don't recognise"
+
+
+def g_driver(g):
+    want = open("/sys/module/nvidia/version").read().strip()
+    got = g.ssh("cat /etc/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1").stdout.strip()
+    need(got == want, f"the guest has NVIDIA {got or 'nothing'}, the host {want}")
+    g.ssh("test -c /dev/nvidia0 && test -c /dev/dri/renderD128 && grep -q ^virtio_gpu_nv /proc/modules")
+    return f"NVIDIA {got}, kernel {g.ssh('uname -r').stdout.strip()}"
+
+
+def g_mode(g):
+    line, hz = wait_desktop(g), host_hz(g)
+    m = re.search(r"on, (\d+x\d+)@(\d+)", line)
+    need(m, line)
+    need(int(m[2]) == hz, f"the desktop runs at {m[1]}@{m[2]}, the host's screen at {hz} Hz")
+    return f"{m[1]}@{m[2]}"
+
+
+def g_input(g):
+    """A key and a pointer move from QEMU arrive in the guest's input devices."""
+    listen = r'''
+import glob, os, select, struct, time
+fds = [os.open(p, os.O_RDONLY | os.O_NONBLOCK) for p in glob.glob("/dev/input/event*")]
+print("ready", flush=True)
+seen, end = set(), time.time() + 6
+while time.time() < end and not {"key", "pointer"} <= seen:
+    for fd in select.select(fds, [], [], 0.5)[0]:
+        data = os.read(fd, 24 * 64)
+        for i in range(0, len(data), 24):
+            t, c, v = struct.unpack("HHi", data[i + 16:i + 24])
+            if (t, c, v) == (1, 42, 1): seen.add("key")
+            if t == 3 and c in (0, 1): seen.add("pointer")
+print(*sorted(seen))
+'''
+    args = g.ssh_args()
+    args[1:1] = ["-o", "BatchMode=yes"]
+    p = subprocess.Popen([*args, "sudo $(command -v python3) -c " + _quote(listen)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    first = p.stdout.readline().strip()
+    if first != "ready":
+        raise Failed("could not listen in the guest: " + p.stderr.read()[-300:])
+    with g.control() as q:
+        for down in (True, False):
+            q.cmd("input-send-event", events=[{"type": "key", "data": {
+                "down": down, "key": {"type": "qcode", "data": "shift"}}}])
+        for x in (12000, 16000):
+            q.cmd("input-send-event", events=[{"type": "abs", "data": {"axis": a, "value": x}} for a in "xy"])
+    out, _ = p.communicate(timeout=15)
+    need(out.split() == ["key", "pointer"], f"arrived: {out.strip() or 'nothing'}")
+    return "key and pointer events arrive"
+
+
+def _quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def png_colours(data):
+    """Number of distinct colours in a coarse sample of an 8-bit RGB(A) PNG."""
+    pos, idat, w, h, bpp = 8, b"", 0, 0, 3
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, colour = struct.unpack(">IIBB", body[:10])
+            need(depth == 8 and colour in (2, 6), f"unexpected PNG format {depth}/{colour}")
+            bpp = 4 if colour == 6 else 3
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    raw, stride = zlib.decompress(idat), w * bpp
+    prev, seen = bytearray(stride), set()
+    for y in range(h):
+        f, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if f:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                if f == 1:
+                    p = a
+                elif f == 2:
+                    p = b
+                elif f == 3:
+                    p = (a + b) // 2
+                else:
+                    e = a + b - c
+                    da, db, dc = abs(e - a), abs(e - b), abs(e - c)
+                    p = a if da <= db and da <= dc else b if db <= dc else c
+                row[i] = (row[i] + p) & 255
+        if y % 8 == 0:
+            seen |= {bytes(row[x * bpp:x * bpp + 3]) for x in range(0, w, 8)}
+        prev = row
+        if y > 400:
+            break  # enough to tell a desktop from a blank screen
+    return w, h, len(seen)
+
+
+def g_picture(g):
+    path = g.results / f"{g.name}.png"
+    vm.screenshot(g, path)
+    w, h, n = png_colours(path.read_bytes())
+    need(n >= 8, f"{w}x{h} with only {n} colours: a blank screen? {path}")
+    return f"{w}x{h}, {n} colours sampled"
+
+
+def _take_frames(g, frames, env, timeout, during=None):
+    """Read `frames` frames back with dlp-check in the viewer's place. Returns its output."""
+    g.stop_viewer()
+    try:
+        p = subprocess.Popen([str(TOOLS["dlp-check"]), str(g.run / "present.sock"), str(frames)], text=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env=os.environ | env, errors="replace")
+        try:
+            if during:
+                time.sleep(0.5)
+                during(p)
+            out, _ = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.send_signal(2)
+            try:
+                out, _ = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, _ = p.communicate()
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    finally:
+        g.start_viewer()
+    return out
+
+
+def _wlsync(g, env, secs):
+    g.ssh(SESSION + f"{env} SECS={secs} setsid /tmp/wlsync > /tmp/wlsync.log 2>&1 < /dev/null & sleep 2.5")
+
+
+def _put_tool(g, name):
+    g.ssh(f"cat > /tmp/{name} && chmod +x /tmp/{name}", input=TOOLS[name].read_bytes(), text=False)
+
+
+def seq(g, iters, frames):
+    _put_tool(g, "wlsync")
+    _wlsync(g, f"FULL=1 ITER={iters}", 60)
+    try:
+        out = _take_frames(g, frames, {"SEQ": "1"}, 40)
+    finally:
+        g.ssh("pkill -x wlsync; true", check=False)
+    (g.results / f"{g.name}-seq-{iters}.txt").write_text(out)
+    m = re.search(r"SEQ (PASS|FAIL): (\d+) frames, (\d+) without the window, (\d+) advanced.*", out)
+    need(m, f"no result: {out[-300:]}")
+    need(m[1] == "PASS", m[0])
+    # A run that never saw the client proves nothing.
+    need(int(m[4]) >= frames // 2, f"too few client frames: {m[0]}")
+    return f"{m[4]} of {m[2]} frames advanced, none stale or half-drawn"
+
+
+def g_seq_light(g):
+    return seq(g, 2000, 600)
+
+
+def g_seq_heavy(g):
+    return seq(g, 20000, 200)
+
+
+def tab_runs(out, switch_ms):
+    """Colours over time from dlp-check CENTRE=1: (red, blue, changes, back-and-forths)."""
+    def label(points):
+        """The tab's colour at any of the points; the others may show the pointer or another window."""
+        found = set()
+        for rgb in points.split():
+            r, g, b = (int(rgb[i:i + 2], 16) for i in (0, 2, 4))
+            if g < 60 and max(r, b) > 200 and min(r, b) < 60:
+                found.add("R" if r > b else "B")
+        return found.pop() if len(found) == 1 else "?"
+    runs = []
+    n = {"R": 0, "B": 0, "?": 0}
+    for rgb, t in re.findall(r"centre seq \d+ rgb ((?:[0-9a-f]{6} )+)t ([0-9.]+)", out):
+        c = label(rgb)
+        n[c] += 1
+        if not runs or runs[-1][0] != c:
+            runs.append((c, float(t)))
+    back = sum(a[0] == c[0] != b[0] and c[1] - b[1] < switch_ms / 2 for a, b, c in zip(runs, runs[1:], runs[2:]))
+    return n["R"], n["B"], max(len(runs) - 1, 0), back
+
+
+def g_tabs(g, switches=30, switch_ms=400):
+    """Red and blue tab, switched back and forth: the old tab must never show again."""
+    g.ssh(SESSION + r'''
+b=$(command -v google-chrome || command -v chromium || command -v chromium-browser) || { echo no Chrome or Chromium >&2; exit 1; }
+rm -rf /tmp/tabprof; mkdir -p /tmp/tabprof
+setsid $b --user-data-dir=/tmp/tabprof --password-store=basic --no-first-run --no-default-browser-check \
+  --start-maximized --remote-debugging-port=9222 'data:text/html,<body style="background:red">' > /tmp/tabs.log 2>&1 < /dev/null &
+for i in $(seq 75); do curl -s http://127.0.0.1:9222/json/version >/dev/null && break; sleep 0.2; done
+curl -sf -X PUT 'http://127.0.0.1:9222/json/new?data:text/html,<body%20style=%22background:blue%22>' >/dev/null || {
+  echo the browser did not start >&2; tail -5 /tmp/tabs.log >&2; exit 1; }
+sleep 3''', timeout=40)
+
+    def switch(check):
+        g.ssh(f'''ids=$(curl -s http://127.0.0.1:9222/json/list | python3 -c 'import json,sys
+print(*[t["id"] for t in json.load(sys.stdin) if t["type"] == "page"][:2])'); set -- $ids; [ $# = 2 ] || exit 1
+for i in $(seq {switches // 2}); do for t in $1 $2; do
+  curl -s http://127.0.0.1:9222/json/activate/$t >/dev/null; sleep {switch_ms / 1000}; done; done''', timeout=60)
+        check.send_signal(2)
+    try:
+        out = _take_frames(g, 100000, {"CENTRE": "1"}, 10, switch)
+    finally:
+        g.ssh('pkill -f "[t]abprof"; true', check=False)
+    (g.results / f"{g.name}-tabs.txt").write_text(out)
+    red, blue, changes, back = tab_runs(out, switch_ms)
+    need(red and blue and changes >= switches // 2, f"too few switches seen: red {red}, blue {blue}, changes {changes}")
+    need(back == 0, f"the old tab came back {back} times in {changes} changes")
+    return f"{changes} tab changes, none went back"
+
+
+def viewer_rows(path):
+    """(t_recv, t_presented, refresh_ns) of the frames that reached the panel."""
+    rows = [r.split(",") for r in path.read_text().splitlines()[1:]]
+    return [(int(r[4]), int(r[6]), int(r[7])) for r in rows if len(r) >= 9 and r[6].isdigit() and int(r[6])]
+
+
+def g_viewer_restart(g):
+    """A viewer that goes away and comes back gets a moving picture again."""
+    _put_tool(g, "wlsync")
+    _wlsync(g, "FULL=1 ITER=400", 25)
+    counts = []
+    for i in range(3):
+        g.stop_viewer()
+        time.sleep(0.5)
+        g.start_viewer(f"restart{i}.csv")
+        time.sleep(2.5)
+        g.stop_viewer()
+        counts.append(len(viewer_rows(g.log(f"restart{i}.csv"))))
+    g.start_viewer()
+    g.ssh("pkill -x wlsync; true", check=False)
+    need(min(counts) >= 60, f"frames on screen after each restart: {counts}")
+    return f"frames on screen after each of 3 restarts: {counts}"
+
+
+def crc_table(text):
+    return dict(re.findall(r"seq (\d+) buffer \d+ crc (0x[0-9a-f]+)", text))
+
+
+def g_crc(g):
+    """Frames drawn by a test program, compared pixel for pixel. Ends the desktop session."""
+    _put_tool(g, "presenter")
+    g.ssh("sudo systemctl stop cosmic-greeter gdm plasmalogin sddm getty@tty1 2>/dev/null; sudo loginctl terminate-seat seat0; sleep 1.5", check=False)
+    drawn, sizes = [], ((500, 400, 60), (512, 400, 60), (1920, 1080, 20))
+
+    def draw(check):
+        for i, (w, h, n) in enumerate(sizes):
+            env = f"W={w} H={h} FRAMES={n} FPS=30 CHECK=1 SEQ0={(1000 + i) * 1000}"
+            p = g.ssh(f'''if id -nG | grep -qw render; then env {env} /tmp/presenter /dev/dri/renderD128
+else sudo env {env} setpriv --reuid user --regid render --init-groups /tmp/presenter /dev/dri/renderD128; fi 2>&1''', timeout=60)
+            drawn.append(p.stdout)
+        time.sleep(0.5)
+        check.send_signal(2)
+    out = _take_frames(g, 100000, {}, 10, draw)
+    (g.results / f"{g.name}-crc.txt").write_text(out + "\n== guest\n" + "\n".join(drawn))
+    want, got = crc_table("\n".join(drawn)), crc_table(out)
+    total = sum(n for *_, n in sizes)
+    need(len(want) == total, f"the guest drew {len(want)} of {total} frames: {''.join(drawn)[-300:]}")
+    bad = [s for s, c in want.items() if got.get(s) != c]
+    need(not bad, f"{len(bad)} of {total} frames differ or are missing, first seq {bad[:3]}")
+    return f"{total} of {total} frames identical"
+
+
+def g_reboot(g):
+    """The guest restarts, its desktop comes back in the same mode and still shows correct frames."""
+    before = getattr(g, "first_mode", None) or desktop_mode(g)  # g_crc has ended the session
+    boot = g.ssh("cat /proc/sys/kernel/random/boot_id").stdout
+    g.ssh("sudo systemctl reboot", timeout=10, check=False)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 60:
+        need(g.running(), "QEMU exited: " + g._tail("qemu.log"))
+        p = g.ssh("cat /proc/sys/kernel/random/boot_id", timeout=5, check=False)
+        if p.returncode == 0 and p.stdout != boot:
+            break
+        time.sleep(1)
+    else:
+        raise Failed("no answer 60 s after the reboot")
+    took = time.monotonic() - t0
+    wait_desktop(g)
+    time.sleep(3)
+    after = desktop_mode(g)
+    need(after == before, f"{after} after the reboot, {before} before")
+    return f"back in {took:.0f} s at {after}; {seq(g, 2000, 300)}"
+
+
+BAD_GUEST = r"BUG:|WARNING:|Oops|Call Trace|soft lockup|no free hold slot|hung_task|blocked for more than"
+BAD_BACKEND = r" ERROR |panicked|event_vq full"
+BAD_QEMU = r"kvm run failed|error:|Assertion"
+
+
+def log_problems(logs):
+    """{"where: message": first line} for every kind of problem in the given logs."""
+    found = {}
+    for where, body, pattern in logs:
+        for line in body.splitlines():
+            m = re.search(pattern, line)
+            if m:
+                found.setdefault(f"{where}: {m[0].strip()}", line.strip())
+    return found
+
+
+def g_logs(g):
+    text = g.ssh("sudo dmesg", check=False).stdout
+    (g.results / f"{g.name}-dmesg.txt").write_text(text)
+    need(text, "could not read the guest's kernel log")
+    found = log_problems((("guest", text, BAD_GUEST),
+                          ("backend", g.log("backend.log").read_text(errors="replace"), BAD_BACKEND),
+                          ("qemu", g.log("qemu.log").read_text(errors="replace"), BAD_QEMU)))
+    if found:
+        raise Failed("; ".join(f"{k} ({v[:140]})" for k, v in found.items()), found)
+    return "no errors in the kernel, backend or QEMU logs"
+
+
+def g_shutdown(g):
+    t0 = time.monotonic()
+    try:
+        g.down(timeout=30)
+    except Error as e:
+        raise Failed(str(e)) from None
+    took = time.monotonic() - t0
+    end = g._tail("supervisor.log", 1).strip()
+    need(end == "qemu exit 0", f"QEMU ended with: {end or 'nothing'}")
+    return f"clean, {took:.0f} s"
+
+
+SMOKE = {"desktop": g_desktop, "driver": g_driver, "mode": g_mode, "input": g_input, "picture": g_picture}
+FULL = SMOKE | {"seq-light": g_seq_light, "seq-heavy": g_seq_heavy, "tabs": g_tabs,
+                "viewer-restart": g_viewer_restart, "logs": g_logs, "crc": g_crc, "reboot": g_reboot}
+END = {"logs-end": g_logs, "shutdown": g_shutdown}
+
+
+# --- perf
+
+def frame_stats(rows):
+    """Rate and late frames on the panel, without the client's first and last moments."""
+    rows = rows[20:-10]
+    need(len(rows) > 100, f"only {len(rows)} frames on screen; was the window hidden?")
+    gaps = [(b[1] - a[1]) / 1e6 for a, b in zip(rows, rows[1:])]
+    refresh = rows[-1][2] / 1e6
+    return {"fps": round(1e3 * len(gaps) / sum(gaps), 1),
+            "late_per_1000": round(1e3 * sum(x > 1.5 * refresh for x in gaps) / len(gaps), 1), "hz": round(1e3 / refresh)}
+
+
+def _latency(text, who):
+    m = re.search(r"commit->presented .*? p50 ([\d.]+) p95 ([\d.]+)", text)
+    need(m, f"{who}: no result: {text[-300:]}")
+    return float(m[1]), float(m[2])
+
+
+def p_perf(g):
+    _put_tool(g, "wlsync")
+    m, host = {}, {}
+    for name, env in (("steady", "FULL=1 ITER=400 SECS=12"), ("sporadic", "FULL=1 ITER=1 GAP_MS=200 SECS=10")):
+        g.stop_viewer()
+        g.start_viewer(f"{name}.csv")
+        time.sleep(1)
+        text = g.ssh(SESSION + f"{env} /tmp/wlsync 2>&1", timeout=40).stdout
+        g.stop_viewer()
+        m[f"guest_{name}_p50_ms"], m[f"guest_{name}_p95_ms"] = _latency(text, "guest")
+        if name == "steady":
+            m |= {f"panel_{k}": v for k, v in frame_stats(viewer_rows(g.log("steady.csv"))).items()}
+        e = dict(x.split("=") for x in env.split())
+        p = sh(TOOLS["wlsync"], timeout=40, env=e)
+        host[f"host_{name}_p50_ms"], host[f"host_{name}_p95_ms"] = _latency(p.stdout + p.stderr, "host")
+        if name == "steady":
+            fps = re.search(r"= ([\d.]+) fps", p.stdout)
+            host["host_fps"] = float(fps[1])
+    g.start_viewer()
+    m |= host
+    return (f"{m['panel_fps']} fps on the {m['panel_hz']} Hz panel (host {m['host_fps']}), "
+            f"{m['panel_late_per_1000']} late per 1000; sporadic p50/p95 {m['guest_sporadic_p50_ms']}/{m['guest_sporadic_p95_ms']} ms"
+            f" (host {m['host_sporadic_p50_ms']}/{m['host_sporadic_p95_ms']})"), m
+
+
+PERF = {"desktop": g_desktop, "perf": p_perf}
+
+
+# --- running and reporting
+
+def known_for(check, guest):
+    for k in tomllib.loads((ROOT / "tests/known-failures.toml").read_text()).get("known", []):
+        if k["check"] == check.removesuffix("-end") and k.get("guest") in (None, guest):
+            return k
+    return None
+
+
+def judge(check, guest, fn):
+    """Run one check and turn its outcome into a result row."""
+    t0, metrics = time.monotonic(), {}
+    known = known_for(check, guest)
+    try:
+        detail = fn()
+        if isinstance(detail, tuple):
+            detail, metrics = detail
+        status = "fixed" if known and not known.get("sometimes") else "pass"
+        if status == "fixed":
+            detail += " (listed as a known failure)"
+    except (Failed, Error, OSError, ValueError, AttributeError, subprocess.SubprocessError) as e:
+        detail = str(e) or type(e).__name__
+        tests = getattr(e, "tests", set())
+        covered = known and (not known.get("tests") or tests and tests <= set(known["tests"]))
+        status = "known" if covered else "fail"
+    return {"check": check, "status": status, "seconds": round(time.monotonic() - t0, 1), "detail": detail, "metrics": metrics}
+
+
+MARK = {"pass": "ok   ", "fail": "FAIL ", "known": "known", "fixed": "FIXED", "skip": "skip "}
+
+
+def show(r):
+    print(f"  {MARK[r['status']]} {r['check']:15} {r['seconds']:5.1f} s  {r['detail'].splitlines()[0][:200] if r['detail'] else ''}", flush=True)
+
+
+def versions():
+    git = lambda *a: sh("git", *a).stdout.strip()  # noqa: E731
+    return {"commit": git("rev-parse", "--short", "HEAD"), "uncommitted_files": len(git("status", "--short").splitlines()),
+            "host_driver": open("/sys/module/nvidia/version").read().strip(), "host_kernel": os.uname().release}
+
+
+def save(out, tier, guest, rows, t0):
+    data = {"tier": tier, "guest": guest, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "seconds": round(time.monotonic() - t0),
+            "ok": all(r["status"] != "fail" for r in rows), "versions": versions(), "checks": rows}
+    (out / f"{tier}{'-' + guest if guest else ''}.json").write_text(json.dumps(data, indent=1))
+    return data
+
+
+def previous_good(tier, guest, before):
+    """The latest passing result of the same tier and guest, older than this run."""
+    name = f"{tier}{'-' + guest if guest else ''}.json"
+    for d in sorted((p for p in RESULTS.glob("*") if p.name < before), reverse=True):
+        if (d / name).exists():
+            data = json.loads((d / name).read_text())
+            if data["ok"]:
+                return data
+    return None
+
+
+def compare(new, old):
+    if not old:
+        print("  nothing to compare with yet")
+        return
+    print(f"  against {old['time']} ({old['versions']['commit']}):")
+    was, same = {r["check"]: r for r in old["checks"]}, True
+    for r in new["checks"]:
+        o = was.pop(r["check"], None)
+        if not o or o["status"] != r["status"]:
+            print(f"    {r['check']}: {o['status'] if o else 'not run'} -> {r['status']}")
+            same = False
+        for k, v in r["metrics"].items():
+            b = o and o["metrics"].get(k)
+            if b is not None and abs(v - b) > max(0.05 * abs(b), 0.5):
+                print(f"    {k}: {b} -> {v}")
+                same = False
+    for name in was:
+        print(f"    {name}: not run this time")
+        same = False
+    if same:
+        print("    no change")
+
+
+def run_quick(out):
+    t0 = time.monotonic()
+    print("quick")
+    # Compile before any test runs, as some measure time. Errors show up again in the checks.
+    for build in (q_backend, q_viewer):
+        with contextlib.suppress(OSError):
+            build(extra=("--no-run",))
+    with cf.ThreadPoolExecutor() as pool:
+        futures = [pool.submit(judge, name, None, fn) for name, fn in QUICK.items()]
+        for f in cf.as_completed(futures):
+            show(f.result())
+    return save(out, "quick", None, [f.result() for f in futures], t0)
+
+
+def run_guest(out, tier, name):
+    checks = {"smoke": SMOKE, "full": FULL, "perf": PERF}[tier] | END
+    t0, rows = time.monotonic(), []
+    print(f"{tier} {name}")
+    g = Guest(name, throwaway=True)
+    g.results = out
+
+    def step(check, fn):
+        rows.append(judge(check, name, fn))
+        show(rows[-1])
+        return rows[-1]["status"] not in ("fail", "known")
+    try:
+        if step("start", lambda: f"SSH answers after {g.up():.0f} s"):
+            alive = True
+            for check, fn in checks.items():
+                if alive:
+                    ok = step(check, lambda: fn(g))
+                    if not ok and check != "shutdown":
+                        # After a failure, only go on with a guest that still answers.
+                        alive = g.running() and g.ssh("true", timeout=8, check=False).returncode == 0
+                else:
+                    rows.append({"check": check, "status": "skip", "seconds": 0, "detail": "the guest no longer answers", "metrics": {}})
+                    show(rows[-1])
+    finally:
+        g.down(force=True)
+        if g.state().get("tag"):
+            for kind in ("backend.log", "qemu.log", "serial.log", "viewer.log", "supervisor.log"):
+                src = g.log(kind)
+                if src.exists():
+                    (out / f"{name}-{kind}").write_bytes(src.read_bytes())
+    return save(out, tier, name, rows, t0)
+
+
+@contextlib.contextmanager
+def undisturbed():
+    """Being told to stop still cleans up, and GNOME doesn't blank the screen for being idle
+    meanwhile (that stops the frames, and a sleeping GPU can kill the guest)."""
+    def stop(*_):
+        raise SystemExit("stopped")
+    old = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    awake = None
+    if shutil.which("gnome-session-inhibit"):
+        awake = subprocess.Popen(["gnome-session-inhibit", "--inhibit", "idle", "--reason", "desklab tests",
+                                  "--inhibit-only"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+    try:
+        yield
+    finally:
+        if awake:
+            awake.terminate()
+            awake.wait()
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+
+
+def run(tier, guests, do_compare):
+    missing = [str(p.relative_to(ROOT)) for p in TOOLS.values() if not p.exists()]
+    if tier != "quick" and missing:
+        raise Error(f"missing {', '.join(missing)}: run scripts/build.sh tools")
+    if tier != "quick" and vm.active():
+        raise Error(f"{vm.active().name} is running; tests need it shut down (desklab down {vm.active().name})")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = RESULTS / stamp
+    out.mkdir(parents=True)
+    results = []
+    for g in [None] if tier == "quick" else guests:
+        if tier == "quick":
+            data = run_quick(out)
+        else:
+            with undisturbed():
+                data = run_guest(out, tier, g)
+        results.append(data)
+        if do_compare:
+            compare(data, previous_good(tier, g, stamp))
+    bad = [r["check"] for d in results for r in d["checks"] if r["status"] == "fail"]
+    print(f"{'FAILED: ' + ', '.join(bad) if bad else 'passed'}; {sum(d['seconds'] for d in results)} s; {out.relative_to(ROOT)}")
+    return not bad
