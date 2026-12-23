@@ -5,6 +5,9 @@
 # SSH into the guest: ssh -p 2222 -i build/ssh/desklab_ed25519 <user>@127.0.0.1
 # Env: QEMU_BIN=<qemu binary> (default: system qemu), PAT=on|off|auto (needs QEMU >= 11;
 #      honor guest PAT, required on Intel hosts for blob/host-visible memory).
+#      SEED=<iso>  attach a cloud-init NoCloud seed (see scripts/arch-install.sh).
+#      SSHKEY=<.pub>  allow this key for root in a guest whose systemd reads SMBIOS
+#             credentials (NixOS live ISO, see scripts/nixos-install.sh).
 set -euo pipefail
 
 mode=${1:?venus|virgl|safe}
@@ -55,6 +58,13 @@ args=(
   -serial file:"$run/serial.log"
 )
 [ -n "$iso" ] && args+=(-drive if=none,id=cd0,file="$iso",media=cdrom,readonly=on -device ide-cd,drive=cd0,bootindex=0)
+if [ -n "${SSHKEY:-}" ]; then
+  # systemd-tmpfiles reads extra lines from this credential. (NixOS doesn't ship
+  # provision.conf, which the simpler ssh.authorized_keys.root credential needs.)
+  cred=$(printf 'd /root/.ssh 0700 root root -\nf+ /root/.ssh/authorized_keys 0600 root root - %s\n' "$(cat "$SSHKEY")" | base64 -w0)
+  args+=(-smbios "type=11,value=io.systemd.credential.binary:tmpfiles.extra=$cred")
+fi
+[ -n "${SEED:-}" ] && args+=(-drive file="$SEED",if=virtio,format=raw,readonly=on)
 
 echo "desklab: $($qemu --version | head -1), accel=$accel, gpu=$gpu" >&2
 exec "$qemu" "${args[@]}"

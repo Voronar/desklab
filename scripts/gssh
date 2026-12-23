@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # ssh into the desklab guest (forwarded on 127.0.0.1:2222)
+# Env: GUSER=user  KNOWN=<known_hosts file> (default build/ssh/known_hosts; one per VM,
+#      since every guest answers on the same port with its own host key)
 root=$(cd "$(dirname "$0")/.." && pwd)
-exec ssh -p 2222 -i "$root/build/ssh/desklab_ed25519" -o UserKnownHostsFile="$root/build/ssh/known_hosts" \
-  -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes -F /dev/null user@127.0.0.1 "$@"
+exec ssh -p 2222 -i "$root/build/ssh/desklab_ed25519" -o UserKnownHostsFile="${KNOWN:-$root/build/ssh/known_hosts}" -o StrictHostKeyChecking=accept-new \
+  -o IdentitiesOnly=yes -o ConnectTimeout=10 -o BatchMode=yes -F /dev/null "${GUSER:-user}"@127.0.0.1 "$@"

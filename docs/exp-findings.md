@@ -276,3 +276,47 @@ Results (QEMU, unlocked clocks):
   - Firefox WebGL `SEQ=1`: PASS (600, 0/0) once Firefox is started before dlp-check. `seq-browser.sh firefox` saw no window because the fresh profile isn't up before the frames run out.
 - **A/B control is not clean yet.** `tools/nofence` (LD_PRELOAD, hides the two fence bits from one process) works on eglinfo. But Chrome under it, with cosmic-comp keeping fences and syncobjs, froze on its first tab (0 changes in 42 switches) instead of flickering: probably the compositor offering explicit sync to a client that can't make fences. That mix can't occur in practice, since every NVIDIA client gets fences. A clean control needs a guest booted with `fences=0` (one login).
 - New open item, not caused by fences: Firefox's WebGL page runs at 20–30 fps through the viewer (p95 interval 73–100 ms) while Chrome holds 59. The same with and without fences (nofence 20.3/22.9 fps, fences 22.5/23.5 fps).
+
+## Exp 4: Arch Linux with minimal Hyprland (2026-12-22) — session runs on the first boot
+Guest: `build/disks/arch.qcow2`, Arch (ISO 2026.12.01), kernel 7.3.9-arch1-1, Hyprland 0.57.2 (aquamarine 0.16.0), Waybar, kitty, wofi. Hyprland's example config and keybinds, autologin on tty1. No driver or backend change was needed.
+- **Install, unattended** (`scripts/arch-install.sh`): the live ISO takes our SSH key from a cloud-init seed disk, and the install runs over SSH in about 40 s. Snapshot `clean-install` in the qcow2 is the state before the guest tools.
+- **Guest tools on Arch:** `guest-tools-guest.sh` now handles both families (GBM directory, mkinitcpio, pacman); 12 s. On Arch it refuses to run if a distro NVIDIA driver is installed, rather than removing it. `virtio_gpu_nv` (0001–0007) builds on 7.3.9 without warnings; before this it was built only on 7.2.15.
+- **Session** (`scripts/cosmic-nvgpu-run.sh build/disks/arch.qcow2`): aquamarine renders on the RTX 4070 with explicit sync, scans out 3 XR24 block-linear buffers; EGL (GBM, Wayland, surfaceless) and Vulkan report 595.112.07. First 1000 flips: 996 done by host events, 1 by the watchdog, 0 present errors, 0 CPU-mapped scanout. 1959 fences, 0 errors, no `event_vq full`. Forwarded input works, Super binds and window dragging included.
+- **Scale:** the virtual connector reports 0x0 mm and no EDID, so Hyprland's `auto` scale picked 2 at 1080p. The guest config sets 1; the driver should report a physical size.
+- Hyprland logs "gpu driver doesn't support dumb buffers" and draws the pointer into the frame (no cursor plane), as COSMIC does.
+- **Frame check** (`scripts/seq-wlsync.sh arch`: wlsync fullscreen on an empty workspace, read back by `dlp-check SEQ=1`): **PASS** at ITER 2000 (600 frames) and ITER 20000 (~65 ms of GPU per frame, 250 frames); every frame advanced, 0 repeated, 0 went back, 0 mixed. It covers an EGL client; Chromium's own buffer path is the next item.
+  - One fence of about 4500 ended with an error status during these runs (first ever seen; the frames were correct). The test kills its client mid-frame, a possible trigger, but two repeats of that didn't reproduce it. Cause open.
+  - The 100 ms watchdog completed 6 more flips (1 → 7) across the runs and the viewer/dlp-check switches. That is the path plan task 5 (buffer ownership) covers.
+- **Chromium tab switches** (`VM=arch scripts/tabs-chrome.sh`, Chromium 159 on native Wayland): **0 back-and-forths** in two runs (60 switches → 59 colour changes, 58 → 57). Chromium reports ANGLE on the RTX 4070, GPU compositing and rasterization on, native fence sync present. No control with fences off was run here.
+- **Hidden viewer:** for about 38 min the viewer got no frame callbacks (window hidden or host locked). Waybar's clock flipped once a second and the 100 ms watchdog completed each flip (11 → 2323), with the RELEASEs still arriving. The session resumed by itself when the window was shown again.
+- With the panel at 120 Hz, continuous guest updates are presented every 8.35 ms (p50) although the KMS mode says 60 Hz: the viewer's FRAME_DONE sets the pace, not the mode. recv→presented p50 21 ms in ordinary use (unlocked clocks).
+- Not run yet: a proper frame rate and latency run, guest reboot.
+
+## Exp 7: NixOS desktop lab, N1–N4 (2026-12-22) — PASSED
+Guest: `build/disks/nixos.qcow2` (64 GiB; snapshot `clean-install` is N1's state), NixOS 26.11 pinned in `nix/flake.lock` to the ISO's nixpkgs (`1fbe61b`), kernel 7.3.10, Hyprland 0.57.2 and aquamarine 0.16.0 (the same as the Arch guest), niri 26.04. No driver or backend change was needed.
+- **N1, install** (`scripts/nixos-install.sh`): 28 s for the install, 4.5 s to boot; a second rebuild gives the same system path.
+  - No QMP typing: `run-control-vm.sh SSHKEY=` passes the key as a systemd credential over SMBIOS. NixOS doesn't ship `provision.conf`, so the usual `ssh.authorized_keys.root` credential does nothing there; `tmpfiles.extra` works.
+- **N2, guest tools** (`nix/guest-tools.nix`): Vulkan and EGL (GBM, surfaceless, device) on the RTX 4070 with 595.112.07; `offscreen-draw` 5/5.
+  - The module has to be installed with the kernel's `modules_install`: nixpkgs 26.11 signs each module there and refuses one without its `.cer`.
+  - The userspace comes from NVIDIA's installer (hash checked against NVIDIA's own), which needs `nvidia.acceptLicense`. `nix-ld` runs the host-built test tools.
+- **N3, Hyprland:** SEQ PASS (600 frames at ITER 2000, 250 at ITER 20000); Chromium tab switches 0 back-and-forths (58 switches, 57 colour changes).
+- **N4, switching** (`scripts/nixos-deploy.sh <configuration>`): Hyprland → niri → Hyprland, 8–13 s each once built, no VM reboot; SEQ passes on both after the switch.
+
+### Frame rate and latency (`scripts/desk-latency.sh`; panel at 120 Hz, guest mode 60 Hz, unlocked clocks: development numbers)
+| Guest | egl-wayland2 | Continuous | commit→presented p50 / p95 | host recv→presented p50 | Sporadic p50 / p95 |
+|---|---|---|---|---|---|
+| NixOS, Hyprland | 1.0.2 (nixpkgs) | 49 fps | 20.0 / 23.1 ms | 7.7 ms | 8.7 / 24.8 ms |
+| Arch, Hyprland | 1.0.1 (host's) | 112 fps | 7.9 / 15.0 ms | 20.4 ms | 6.9 / 46.4 ms |
+
+- **The gap is egl-wayland2's commit timing meeting our wrong refresh timing.** 1.0.2 fixes a units bug in presentation timestamps (commit `8cdf00aa4d`), so it now schedules each frame one refresh after the last present. The guest reports a 60 Hz mode and flip times that aren't vblanks, while the host paces flips at 120 Hz. In 1.0.1 the targets were meaningless and the client ran unpaced.
+  - Same client and session on NixOS: 1.0.2 52 fps; 1.0.2 with only that commit reverted 110; 1.0.1 110; 1.0.3 51; the older egl-wayland 120.
+  - With a 120 Hz mode set in Hyprland, unmodified 1.0.2 reaches 86 fps. The rest probably needs real flip timestamps (task 8).
+  - Not worked around: 1.0.2 is right. Arch's 112 fps is above its own 60 Hz mode.
+  - Ruled out by toggling: preemption model, real-time scheduling, `rcu_expedited`.
+- `wlsync INTERVAL=0` didn't finish with 1.0.2 (stopped after over a minute). Not looked into.
+
+### For later tasks
+- **niri** starts and draws with its default config. "no free hold slot" was logged once, at a session start (task 5).
+- **niri, Chromium tab switches: inconclusive.** The page centre read white in every frame, also with `--start-fullscreen`, so the test saw neither tab. Open for N6.
+- **Fence errors:** 3 of about 38,700 in the second boot, 1 of 2670 in the first; the frames were correct. The counter rose during runs of the SEQ and tab tests, which kill their client, as on Arch.
+- niri's startup hotkey panel covers the area the SEQ check samples, which reads as "mixed" frames; the config skips it.

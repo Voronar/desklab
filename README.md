@@ -86,6 +86,14 @@ like VirtualBox Guest Additions.
   an image with Weston, kmscube and cosmic-comp from `fetch-debs.py`);
   `CASES=weston exp4-qemu-run.sh` shows Weston's desktop in the viewer,
   `CASES=cosmic` cosmic-comp's (`CLIENTS=egl,vk,term,sync`).
+  `arch-install.sh` installs a minimal Arch + Hyprland guest unattended;
+  `guest-tools-install.sh` adds the guest tools (Pop!_OS, Arch), and
+  `cosmic-nvgpu-run.sh <disk>` boots any of the guests on the NVIDIA path.
+  `nixos-install.sh` installs the NixOS guest unattended, and
+  `nixos-deploy.sh <configuration>` rebuilds it from `nix/` and restarts its session.
+  `desk-latency.sh <vm>` measures a desktop's frame rate and latency.
+- `nix/`: the NixOS guest as a flake, one configuration per desktop
+  (`nix/desktops/`); `guest-tools.nix` is the guest tools as a NixOS module.
 - `tools/gbmprobe/`: NVIDIA GBM + EGL on a guest DRM node, presented per frame
   (`LOAD=N`: slow frames for the sync check).
 - `tools/wlsync/`: Wayland EGL client whose frames encode a counter;

@@ -7,6 +7,12 @@ gt=/tmp/desklab-gt
 opt=/opt/desklab/nvidia
 export DEBIAN_FRONTEND=noninteractive
 log() { echo "guest-tools: $*" >&2; }
+. /etc/os-release
+case " $ID ${ID_LIKE:-} " in
+  *" arch "*) family=arch gbmdir=/usr/lib/gbm ;;
+  *" debian "*|*" ubuntu "*) family=debian gbmdir=/usr/lib/x86_64-linux-gnu/gbm ;;
+  *) log "unsupported distro: $ID"; exit 1 ;;
+esac
 
 # 1. The distro's NVIDIA kernel modules must never load: there is no NVIDIA PCI
 #    device, and nvidia.ko would take char major 195 from virtio_gpu_nv.
@@ -30,12 +36,21 @@ for u in nvidia-powerd nvidia-persistenced; do systemctl disable --now "$u" 2>/d
 # 2. Remove the distro's NVIDIA driver (kernel module + userspace): its userspace
 #    is a different release from the host's and the host driver refuses it.
 #    Version-independent pieces (libnvidia-egl-wayland1, nvidia-settings) stay.
+if [ $family = debian ]; then
 pkgs=$(dpkg-query -W -f '${Package}:${Architecture} ${db:Status-Abbrev}\n' |
   awk '$2 ~ /^ii/ {print $1}' |
   grep -E '^(lib)?nvidia-.*-[0-9]{3}(-[0-9.]+)?:|^xserver-xorg-video-nvidia-[0-9]{3}:' || true)
 if [ -n "$pkgs" ]; then
   log "removing distro NVIDIA packages: $(echo $pkgs)"
   apt-get remove -y --purge $pkgs >/tmp/desklab-gt/apt.log 2>&1 || { tail -20 /tmp/desklab-gt/apt.log; exit 1; }
+fi
+else
+  # Arch: nothing to remove on a minimal install. A distro driver there may be a
+  # dependency of the desktop (opengl-driver), so leave removing it to the user.
+  pkgs=$(pacman -Qq | grep -E '^(lib32-)?(nvidia|opencl-nvidia)(-|$)' | grep -vE '^nvidia-settings$' || true)
+  [ -z "$pkgs" ] || { log "remove the distro's NVIDIA driver first: $(echo $pkgs)"; exit 1; }
+  pacman -S --noconfirm --needed dkms gcc make egl-wayland >/tmp/desklab-gt/pacman.log 2>&1 ||
+    { tail -20 /tmp/desklab-gt/pacman.log; exit 1; }
 fi
 
 # 3. Host NVIDIA userspace, system-wide.
@@ -56,7 +71,8 @@ for j in "$gt"/egl/*.json; do
 done
 cp "$opt/lib/nvidia-application-profiles-$NV_VER-rc" /usr/share/nvidia/
 # NVIDIA's GBM backend: Mesa's libgbm looks in its default dir.
-ln -sfn "$opt/lib/libnvidia-allocator.so.1" /usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so
+mkdir -p $gbmdir
+ln -sfn "$opt/lib/libnvidia-allocator.so.1" $gbmdir/nvidia-drm_gbm.so
 for b in nvidia-smi nvidia-debugdump; do ln -sfn "$opt/bin/$b" /usr/local/bin/$b; done
 echo "$NV_VER" > /opt/desklab/host-driver-version
 
@@ -76,6 +92,7 @@ EOF
 dkms install "$name/$dver" -k "$(uname -r)" >/tmp/desklab-gt/dkms.log 2>&1 || { tail -30 /tmp/desklab-gt/dkms.log; exit 1; }
 log "module: $(modinfo -n virtio_gpu_nv) ($(modinfo -F vermagic virtio_gpu_nv | cut -d' ' -f1))"
 
-update-initramfs -u >/tmp/desklab-gt/initramfs.log 2>&1 || log "update-initramfs failed (see /tmp/desklab-gt/initramfs.log)"
+if [ $family = arch ]; then mkinitcpio -P; else update-initramfs -u; fi >/tmp/desklab-gt/initramfs.log 2>&1 ||
+  log "initramfs update failed (see /tmp/desklab-gt/initramfs.log)"
 log "libs: $(ldconfig -p | grep -c "$opt") entries from $opt; libEGL_nvidia -> $(ldconfig -p | awk '/libEGL_nvidia.so.0 /{print $NF; exit}')"
 log "done; boot with scripts/cosmic-nvgpu-run.sh"

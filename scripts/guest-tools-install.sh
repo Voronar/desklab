@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Guest tools v0 (Exp 3): install virtio-nvgpu's guest side into a stock
-# Ubuntu-family guest (Pop!_OS 26.04) over SSH, the way VirtualBox Guest
+# guest (Pop!_OS 26.04, Arch) over SSH, the way VirtualBox Guest
 # Additions would:
 #   - virtio_gpu_nv.ko (our patched tree, 0001-0007) built by DKMS for the guest's kernel
 #   - the HOST's NVIDIA userspace (it must match the host driver, not the guest's
