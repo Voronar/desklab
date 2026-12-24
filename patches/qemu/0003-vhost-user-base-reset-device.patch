@@ -1,0 +1,60 @@
+desklab: vhost-user-base passes a device reset on; no mapping requests after a stop
+
+vhost-user-base had no get_vhost, so virtio_reset() never sent RESET_DEVICE to a
+back-end that asks for it. And vhost_dev_stop() clears hdev->vdev, which the
+SHMEM_MAP and SHMEM_UNMAP handlers used unchecked: a request that arrived after
+the stop crashed QEMU.
+
+--- a/hw/virtio/vhost-user-base.c
++++ b/hw/virtio/vhost-user-base.c
+@@ -151,6 +151,12 @@
+     }
+ }
+ 
++/* desklab: lets virtio_reset() pass a device reset on (RESET_DEVICE). */
++static struct vhost_dev *vub_get_vhost(VirtIODevice *vdev)
++{
++    return &VHOST_USER_BASE(vdev)->vhost_dev;
++}
++
+ static void vub_set_config(VirtIODevice *vdev, const uint8_t *config_data)
+ {
+     VHostUserBase *vub = VHOST_USER_BASE(vdev);
+@@ -418,6 +424,7 @@
+     vdc->get_config = vub_get_config;
+     vdc->set_config = vub_set_config;
+     vdc->set_status = vub_set_status;
++    vdc->get_vhost = vub_get_vhost;
+ }
+ 
+ static const TypeInfo vub_types[] = {
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -1975,6 +1975,15 @@
+         goto send_reply;
+     }
+ 
++    /*
++     * desklab: the device was stopped (vhost_dev_stop() clears vdev) while the
++     * back-end was asking. A reset drops all mappings, so refuse a new one.
++     */
++    if (!dev->vdev) {
++        ret = -ENODEV;
++        goto send_reply;
++    }
++
+     if (QSIMPLEQ_EMPTY(&dev->vdev->shmem_list)) {
+         error_report("Device has no VIRTIO Shared Memory Regions. "
+                      "Requested ID: %d", vu_mmap->shmid);
+@@ -2080,6 +2089,11 @@
+     Error *local_err = NULL;
+     int ret = 0;
+ 
++    /* desklab: stopped, as above; its reset removes the mapping. */
++    if (!dev->vdev) {
++        goto send_reply;
++    }
++
+     if (QSIMPLEQ_EMPTY(&dev->vdev->shmem_list)) {
+         error_report("Device has no VIRTIO Shared Memory Regions. "
+                      "Requested ID: %d", vu_mmap->shmid);

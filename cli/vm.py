@@ -77,6 +77,7 @@ class Qmp:
                 return reply["return"]
 
     def close(self):
+        self.f.close()  # it keeps the socket open, and QEMU serves one client at a time
         self.sock.close()
 
     def __enter__(self):
@@ -271,9 +272,9 @@ class Guest:
 
     # --- viewer
 
-    def start_viewer(self, csv="viewer.csv"):
+    def start_viewer(self, csv="viewer.csv", env=None):
         return self._spawn("viewer", [VIEWER, self.run / "present.sock", "--qmp", self.run / "qmp.sock",
-                                      "--log", self.log(csv)], "viewer.log")
+                                      "--log", self.log(csv)], "viewer.log", env)
 
     def stop_viewer(self):
         self._stop("viewer", signal.SIGINT)  # it writes its CSV on SIGINT

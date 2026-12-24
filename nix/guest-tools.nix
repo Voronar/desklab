@@ -54,10 +54,11 @@ in
   boot.extraModprobeConfig = lib.concatMapStrings (m: "install ${m} ${pkgs.coreutils}/bin/false\n") never;
 
   # NVIDIA's libraries next to Mesa in /run/opengl-driver. Mesa's EGL vendor has to stay:
-  # compositors need it. Same pieces as nixpkgs' hardware.nvidia for driver 595.
+  # compositors need it. The pieces of nixpkgs' hardware.nvidia for driver 595, without
+  # egl-wayland2: programs lose frames with it here (docs/exp-findings.md).
   hardware.graphics = {
     enable = true;
-    extraPackages = [ nvidia.out pkgs.egl-wayland pkgs.egl-wayland2 pkgs.egl-gbm pkgs.egl-x11 ];
+    extraPackages = [ nvidia.out pkgs.egl-wayland pkgs.egl-gbm pkgs.egl-x11 ];
   };
   environment.etc = {
     "egl/egl_external_platform.d".source = "/run/opengl-driver/share/egl/egl_external_platform.d/";

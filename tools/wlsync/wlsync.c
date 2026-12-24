@@ -2,7 +2,8 @@
  *
  * A maximized xdg toplevel. Each frame runs a deliberately slow fragment
  * shader over the whole window and ends with one solid color that encodes
- * the frame counter: R = n & 0xff, G = (n >> 8) & 0xff, B = 0xA5. If the
+ * the frame counter: B = 0x40 | bits 0-3, R = 0x20 | bits 4-7, G = 0x30 | bits
+ * 8-11, a dark blue whose changes the eye doesn't notice. If the
  * compositor samples a buffer before the GPU has finished it, the composited
  * frame shows a half-drawn window (mixed colors) or the buffer's previous
  * contents (the counter goes back). tools/present/dlp-check SEQ=1 checks for
@@ -191,8 +192,8 @@ int main(void) {
 			wl_egl_window_resize(ew, bw = width, bh = height, 0, 0);
 		frame++;
 		glViewport(0, 0, width, height);
-		glUniform4f(u_col, (float)(frame & 0xff) / 255.0f, (float)((frame >> 8) & 0xff) / 255.0f,
-			    (float)0xA5 / 255.0f, 1.0f);
+		glUniform4f(u_col, (float)(0x20 | (frame >> 4 & 15)) / 255.0f, (float)(0x30 | (frame >> 8 & 15)) / 255.0f,
+			    (float)(0x40 | (frame & 15)) / 255.0f, 1.0f);
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 		double ts = now();
 		struct wp_presentation_feedback *fb = pres ? wp_presentation_feedback(pres, surf) : NULL;

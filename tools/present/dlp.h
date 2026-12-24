@@ -30,6 +30,7 @@ enum dlp_type {
 	DLP_IMPORT = 0x81,   /* a new buffer, with its fds */
 	DLP_PRESENT = 0x82,  /* show this buffer */
 	DLP_DESTROY = 0x83,  /* forget this buffer */
+	DLP_CURSOR = 0x84,   /* the guest's pointer moved or changed */
 };
 
 struct dlp_hdr {
@@ -108,6 +109,24 @@ struct dlp_present {
 	uint64_t t_submit_ns; /* producer clock; the host's own in Step 0 */
 	uint64_t t_ready_ns;  /* when the render fence signalled */
 };
+
+/* The guest's pointer. With DLP_CURSOR_IMAGE its image is new: width * height
+ * premultiplied ARGB8888 pixels follow. x, y: where the image's top left corner is
+ * on the guest's screen. */
+struct dlp_cursor {
+	struct dlp_hdr hdr;
+	uint32_t flags;
+	uint32_t width;
+	uint32_t height;
+	int32_t x;
+	int32_t y;
+	uint32_t screen_width;
+	uint32_t screen_height;
+	uint32_t pad;
+	uint32_t pixels[];
+};
+#define DLP_CURSOR_VISIBLE 0x1
+#define DLP_CURSOR_IMAGE 0x2
 
 struct dlp_destroy {
 	struct dlp_hdr hdr;

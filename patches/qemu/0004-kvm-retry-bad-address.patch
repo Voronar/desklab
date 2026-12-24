@@ -1,0 +1,75 @@
+desklab 0.1: retry KVM_RUN while the host's GPU memory is away
+
+While the host GPU sleeps, NVIDIA's driver revokes the mappings behind the guest's
+shared-memory window, and KVM_RUN fails with "Bad address" on the first access, though
+that access has started the wake-up. QEMU stopped the VM for good. Run the vCPU again
+for up to 10 s first. Written from the code; not yet tried on a sleeping GPU.
+Applies after 0001-0003.
+
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -3450,6 +3450,47 @@
+     return ret;
+ }
+ 
++/*
++ * desklab: KVM_RUN fails with -EFAULT when the guest touches a page whose
++ * mapping the host has taken away for the moment. NVIDIA's driver does that to
++ * the GPU memory behind a shared-memory window while the GPU sleeps: its fault
++ * handler starts the wake-up and asks for a retry, and KVM tries only once.
++ * The vCPU has not moved, so running it again repeats the access. Give the
++ * host this long before calling it fatal.
++ */
++#define KVM_EFAULT_RETRY_MS 10000
++#define KVM_EFAULT_RETRY_SLEEP_US 5000
++
++static bool kvm_efault_retry(CPUState *cpu, int run_ret)
++{
++    static __thread int64_t since; /* one vCPU per thread; 0: running fine */
++    static __thread unsigned tries;
++    int64_t now;
++
++    if (run_ret != -EFAULT) {
++        if (since && run_ret >= 0) {
++            warn_report("kvm: CPU %d runs again after %" PRId64 " ms, %u tries",
++                        cpu->cpu_index,
++                        qemu_clock_get_ms(QEMU_CLOCK_REALTIME) - since, tries);
++            since = 0;
++        }
++        return false;
++    }
++    now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    if (!since) {
++        since = now;
++        tries = 0;
++        warn_report("kvm: CPU %d: host memory not available (bad address), "
++                    "retrying", cpu->cpu_index);
++    } else if (now - since > KVM_EFAULT_RETRY_MS) {
++        since = 0;
++        return false;
++    }
++    tries++;
++    g_usleep(KVM_EFAULT_RETRY_SLEEP_US);
++    return true;
++}
++
+ int kvm_cpu_exec(CPUState *cpu)
+ {
+     struct kvm_run *run = cpu->kvm_run;
+@@ -3508,6 +3549,16 @@
+         }
+ #endif
+ 
++        /* In a confidential guest it is a page conversion: handled below. */
++        if (!(run_ret == -EFAULT &&
++              run->exit_reason == KVM_EXIT_MEMORY_FAULT &&
++              current_machine->cgs) &&
++            kvm_efault_retry(cpu, run_ret)) {
++            /* Back through the vCPU loop, so it can still be stopped. */
++            ret = EXCP_INTERRUPT;
++            break;
++        }
++
+         if (run_ret < 0) {
+             if (run_ret == -EINTR || run_ret == -EAGAIN) {
+                 trace_kvm_io_window_exit();

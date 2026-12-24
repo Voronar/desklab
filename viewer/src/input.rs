@@ -5,7 +5,7 @@
 //! Keys go as QEMU "qnum" numbers (XT set 1, 0x80 for E0-prefixed keys), which
 //! QEMU maps back to Linux keycodes for virtio-input; the guest's own keymap
 //! applies. Pointer coordinates are scaled to QEMU's 0..0x7fff abs range over
-//! the buffer currently shown. Events are sent once per wl_pointer.frame (or
+//! the picture's size in the window. Events are sent once per wl_pointer.frame (or
 //! per key), so a burst of motion becomes one QMP command.
 //!
 //! Host shortcuts (Super, Alt+Tab) are inhibited while the window has keyboard
@@ -21,6 +21,8 @@ use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 };
+
+use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 use crate::State;
 
@@ -77,8 +79,10 @@ pub struct Input {
     events: Vec<String>,
     held_keys: HashSet<u32>,
     held_buttons: HashSet<u32>,
-    /// Size of the buffer on screen: pointer coordinates are relative to it.
-    pub buf_size: (u32, u32),
+    /// Size of the picture on the desktop: pointer coordinates are relative to it.
+    pub size: (i32, i32),
+    /// Set while the pointer is on the window's border instead: its enter serial, and the edge.
+    border: Option<(u32, ResizeEdge)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     surface: Option<wl_surface::WlSurface>,
@@ -101,7 +105,7 @@ impl Input {
         });
         Input {
             qmp, events: Vec::new(), held_keys: HashSet::new(), held_buttons: HashSet::new(),
-            buf_size: (0, 0), pointer: None, keyboard: None, surface: None, seat: None,
+            size: (0, 0), border: None, pointer: None, keyboard: None, surface: None, seat: None,
             inhibit_mgr: None, inhibitor: None, want_inhibit: true, focused: false, rctrl_alone: false,
             scroll_acc: (0.0, 0.0), sent: 0,
         }
@@ -170,10 +174,11 @@ impl Input {
         self.events.push(format!("{{\"type\":\"btn\",\"data\":{{\"down\":{down},\"button\":\"{name}\"}}}}"));
     }
 
-    fn motion(&mut self, x: f64, y: f64) {
-        let (w, h) = self.buf_size;
-        if w == 0 || h == 0 {
-            return;
+    /// Sends the position; returns it as fractions of the picture.
+    fn motion(&mut self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (w, h) = self.size;
+        if w <= 0 || h <= 0 {
+            return None;
         }
         let ax = (x / w as f64 * ABS_MAX).clamp(0.0, ABS_MAX) as u32;
         let ay = (y / h as f64 * ABS_MAX).clamp(0.0, ABS_MAX) as u32;
@@ -181,6 +186,7 @@ impl Input {
         self.events.retain(|e| !e.starts_with("{\"type\":\"abs\""));
         self.events.push(format!("{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{ax}}}}}"));
         self.events.push(format!("{{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{ay}}}}}"));
+        Some((ax as f64 / ABS_MAX, ay as f64 / ABS_MAX))
     }
 
     fn wheel(&mut self, name: &str) {
@@ -250,16 +256,46 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(st: &mut Self, ptr: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(),
-             _: &Connection, _: &QueueHandle<Self>) {
+             _: &Connection, qh: &QueueHandle<Self>) {
         use wl_pointer::Event;
         let inp = &mut st.input;
+        if let Some(win) = st.win.as_mut() {
+            // The border resizes the window; nothing on it is for the guest.
+            match (&ev, inp.border) {
+                (Event::Enter { serial, surface, surface_x, surface_y }, _) if win.is_border(surface) => {
+                    inp.border = Some((*serial, win.hover(ptr, *serial, *surface_x, *surface_y, qh)));
+                    return;
+                }
+                (Event::Motion { surface_x, surface_y, .. }, Some((serial, _))) => {
+                    inp.border = Some((serial, win.hover(ptr, serial, *surface_x, *surface_y, qh)));
+                    return;
+                }
+                (Event::Button { serial, button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. },
+                 Some((_, edge))) => {
+                    if let Some(seat) = &inp.seat {
+                        win.start_resize(seat, *serial, edge);
+                    }
+                    return;
+                }
+                (Event::Leave { .. }, Some(_)) => { inp.border = None; return; }
+                (Event::Button { .. } | Event::Axis { .. } | Event::AxisDiscrete { .. }, Some(_)) => return,
+                _ => {}
+            }
+        }
         match ev {
             Event::Enter { serial, surface_x, surface_y, .. } => {
-                // The guest draws its own cursor into the frame.
-                ptr.set_cursor(serial, None, 0, 0);
-                inp.motion(surface_x, surface_y);
+                // Invisible until the guest says what its pointer looks like; without a
+                // pointer plane it draws its own into the frame.
+                let at = inp.motion(surface_x, surface_y);
+                if let Some(c) = st.cursor.as_mut() {
+                    c.enter(ptr, serial);
+                    at.into_iter().for_each(|p| c.moved(p));
+                }
             }
             Event::Leave { .. } => {
+                if let Some(c) = st.cursor.as_mut() {
+                    c.leave();
+                }
                 for b in std::mem::take(&mut inp.held_buttons) {
                     if let Some(n) = button_name(b) {
                         inp.button(n, false);
@@ -267,7 +303,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 }
                 inp.flush();
             }
-            Event::Motion { surface_x, surface_y, .. } => inp.motion(surface_x, surface_y),
+            Event::Motion { surface_x, surface_y, .. } => {
+                if let (Some(p), Some(c)) = (inp.motion(surface_x, surface_y), st.cursor.as_mut()) {
+                    c.moved(p);
+                }
+            }
             Event::Button { button, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 if let Some(n) = button_name(button) {

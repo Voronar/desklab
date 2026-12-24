@@ -4,14 +4,17 @@
 //!
 //!   desklab-viewer SOCKET [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]] [--qmp QMP.sock]
 //!
+//! The window can be resized; the picture is scaled to it (src/window.rs).
 //! With --qmp, keyboard and pointer input in the window go to QEMU (src/input.rs).
 //!
 //! The producer listens on SOCKET; the viewer connects and sends HELLO with
 //! the format/modifier pairs the compositor offers. On EOF it prints a summary.
 
+mod cursor;
 mod input;
 mod proto;
 mod sync;
+mod window;
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -28,6 +31,11 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 use wayland_protocols::wp::commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+/// A frame that waited this long for the compositor to ask for one is committed
+/// anyway. A hidden window or a dark screen gets no frame callbacks, and only a new
+/// commit makes the compositor release the buffer before it, which the guest waits for.
+const HIDDEN_NS: u64 = 100_000_000;
 
 /// Set by SIGINT/SIGTERM: a producer like the backend never hangs up, so this
 /// is how a run ends with its summary and log written.
@@ -155,7 +163,8 @@ struct Feedback {
 struct State {
     running: bool,
     configured: bool,
-    surface: Option<wl_surface::WlSurface>,
+    win: Option<window::Window>,
+    cursor: Option<cursor::Cursor>,
     feedback: Feedback,
     clock_id: u32,
     // events gathered during dispatch, handled after it
@@ -219,6 +228,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         if let xdg_surface::Event::Configure { serial } = ev {
             xs.ack_configure(serial);
             st.configured = true;
+            if let Some(w) = st.win.as_mut() {
+                w.dirty = true;
+            }
         }
     }
 }
@@ -226,8 +238,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(st: &mut Self, _: &xdg_toplevel::XdgToplevel, ev: xdg_toplevel::Event, _: &(),
              _: &Connection, _: &QueueHandle<Self>) {
-        if let xdg_toplevel::Event::Close = ev {
-            st.running = false;
+        use xdg_toplevel::Event;
+        match (ev, st.win.as_mut()) {
+            (Event::Close, _) => st.running = false,
+            (Event::Configure { width, height, states }, Some(w)) => w.configure(width, height, &states),
+            (Event::ConfigureBounds { width, height }, Some(w)) => w.configure_bounds(width, height),
+            _ => {}
         }
     }
 }
@@ -410,12 +426,14 @@ fn main() {
     let input = input::Input::new(qmp_path.as_deref());
     let seat: Option<wl_seat::WlSeat> =
         if input.enabled() { globals.bind(&qh, 5..=7, ()).ok() } else { None };
-    let inhibit_mgr = if input.enabled() { globals.bind(&qh, 1..=1, ()).ok() } else { None };
+    // Tests set DLP_NO_INHIBIT: the host's desktop asks the user before it allows an inhibitor.
+    let inhibit_mgr = if input.enabled() && std::env::var_os("DLP_NO_INHIBIT").is_none() { globals.bind(&qh, 1..=1, ()).ok() } else { None };
 
     let mut st = State {
         running: true,
         configured: false,
-        surface: None,
+        win: None,
+        cursor: None,
         feedback: Feedback::default(),
         clock_id: u32::MAX,
         released: Vec::new(),
@@ -442,8 +460,9 @@ fn main() {
     if fullscreen {
         top.set_fullscreen(None);
     }
+    st.win = Some(window::Window::new(&globals, &qh, &compositor, &surface, xs, top, seat.is_some()));
     surface.commit();
-    st.surface = Some(surface.clone());
+    st.cursor = Some(cursor::Cursor::new(&globals, &qh, &compositor));
     st.input.setup(&surface, seat, inhibit_mgr);
     // Explicit sync with the host compositor unless DLP_NO_SYNCOBJ is set.
     let mut sync: Option<sync::Sync> = if std::env::var_os("DLP_NO_SYNCOBJ").is_some() { None } else {
@@ -490,7 +509,12 @@ fn main() {
     let mut recs: HashMap<u64, Rec> = HashMap::new();
     let mut done: Vec<Rec> = Vec::new();
     let mut pending: Option<proto::Present> = None; // waiting for the frame callback
-    let mut pending_recv = 0u64;
+    let mut pending_since = 0u64; // when the first frame of this wait came
+    // Test aid: behave as if the window were hidden.
+    let no_callbacks = std::env::var_os("DLP_NO_CALLBACKS").is_some();
+    // Test aid: a headless compositor's virtual monitor has a steady refresh but doesn't
+    // call its frames vsynced; the guest follows the host's refresh only when they are.
+    let assume_vsync = if std::env::var_os("DLP_ASSUME_VSYNC").is_some() { 1 } else { 0 };
     let mut cb_outstanding = false;
     let mut last_presented_seq = 0u64;
     let mut next_target = 0u64; // paced: presentation time for the next commit
@@ -499,20 +523,22 @@ fn main() {
     let mut requested = false; // a FRAME_DONE is out and no PRESENT has answered it
     let mut refresh_ns = 0u32;
     let mut eof = false;
-    let mut pkt = vec![0u8; 4096];
+    let mut pkt = vec![0u8; 128 * 1024]; // room for a pointer image
     let mut failed: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
     // Commits one frame. Called when nothing is in flight or on the callback.
     // `target`: wanted presentation time (CLOCK_MONOTONIC ns), 0 for none; it
     // goes out through wp_commit_timer_v1 when the compositor has it.
-    let size = std::cell::Cell::new((0u32, 0u32)); // last committed buffer, for input scaling
     let commit = |p: &proto::Present, bufs: &HashMap<u32, Buf>, recs: &mut HashMap<u64, Rec>,
-                  qh: &QueueHandle<State>, target: u64, sync: &mut Option<sync::Sync>| -> bool {
+                  qh: &QueueHandle<State>, target: u64, sync: &mut Option<sync::Sync>,
+                  win: &mut Option<window::Window>| -> bool {
         let Some(b) = bufs.get(&p.buffer_id) else {
             eprintln!("viewer: PRESENT of unknown buffer {}", p.buffer_id);
             return false;
         };
-        size.set((b.width, b.height));
+        if let Some(w) = win.as_mut() {
+            w.layout(b.width, b.height);
+        }
         surface.attach(Some(&b.wl), 0, 0);
         surface.damage_buffer(0, 0, b.width as i32, b.height as i32);
         surface.frame(qh, ());
@@ -543,12 +569,10 @@ fn main() {
                 let _ = send(sfd, &proto::release(id));
             }
         }
-        if st.frame_done {
-            st.frame_done = false;
+        if std::mem::take(&mut st.frame_done) && !no_callbacks {
             cb_outstanding = false;
             if let Some(p) = pending.take() {
-                let _ = pending_recv;
-                cb_outstanding = commit(&p, &bufs, &mut recs, &qh, std::mem::take(&mut next_target), &mut sync);
+                cb_outstanding = commit(&p, &bufs, &mut recs, &qh, std::mem::take(&mut next_target), &mut sync, &mut st.win);
             }
             // Full rate: every frame callback asks for a frame. Paced rates
             // are driven by presentation feedback below instead, because
@@ -556,6 +580,15 @@ fn main() {
             // is not locked to vblank.
             if !eof && !requested && pace_k(target_fps, refresh_ns) == 1 {
                 if trace { eprintln!("{} cb -> FRAME_DONE (refresh {refresh_ns})", now_ns() / 1000); }
+                requested = true;
+                let _ = send(sfd, &proto::frame_done(now_ns()));
+            }
+        }
+        if pending.is_some() && now_ns() >= pending_since + HIDDEN_NS {
+            let p = pending.take().unwrap();
+            next_target = 0;
+            cb_outstanding |= commit(&p, &bufs, &mut recs, &qh, 0, &mut sync, &mut st.win);
+            if !eof && !requested {
                 requested = true;
                 let _ = send(sfd, &proto::frame_done(now_ns()));
             }
@@ -611,7 +644,7 @@ fn main() {
                         frame_done_at = Some((t + (k - 1) * refresh_ns as u64).saturating_sub(lead));
                     }
                 }
-                r.flags |= flags;
+                r.flags |= flags | if t > 0 { assume_vsync } else { 0 };
                 if !eof {
                     let _ = send(sfd, &proto::presented(seq, t, refresh, r.flags));
                 }
@@ -625,7 +658,14 @@ fn main() {
                 done.push(r);
             }
         }
-        st.input.buf_size = size.get();
+        if let Some(w) = st.win.as_mut() {
+            w.relayout();
+            st.input.size = w.size;
+            if let Some(c) = st.cursor.as_mut() {
+                c.window(w.size);
+                c.settle();
+            }
+        }
         st.input.flush();
         queue.flush().expect("viewer: flush");
 
@@ -638,7 +678,9 @@ fn main() {
         ];
         let watched = sync.as_ref().map(|s| s.watch()).unwrap_or_default();
         pfd.extend(watched.iter().map(|&(fd, _)| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
-        let timeout = match (eof, frame_done_at) {
+        let wake = [frame_done_at, pending.as_ref().map(|_| pending_since + HIDDEN_NS),
+                    st.cursor.as_ref().and_then(|c| c.wake())].into_iter().flatten().min();
+        let timeout = match (eof, wake) {
             (true, _) => 1000,
             (false, Some(at)) => ((at.saturating_sub(now_ns()) + 999_999) / 1_000_000) as i32,
             (false, None) => -1,
@@ -737,6 +779,9 @@ fn main() {
                                                      t_ready: p.t_ready_ns, t_recv: t, ..Default::default() });
                             if cb_outstanding {
                                 // Mailbox: a newer frame replaces one still waiting.
+                                if pending.is_none() {
+                                    pending_since = t;
+                                }
                                 if let Some(old) = pending.replace(p) {
                                     if let Some(mut r) = recs.remove(&old.seq) {
                                         r.flags |= proto::REPLACED;
@@ -745,9 +790,13 @@ fn main() {
                                     }
                                     let _ = send(sfd, &proto::release(old.buffer_id));
                                 }
-                                pending_recv = t;
                             } else {
-                                cb_outstanding = commit(&p, &bufs, &mut recs, &qh, std::mem::take(&mut next_target), &mut sync);
+                                cb_outstanding = commit(&p, &bufs, &mut recs, &qh, std::mem::take(&mut next_target), &mut sync, &mut st.win);
+                            }
+                        }
+                        Ok(proto::Msg::Cursor(c)) => {
+                            if let Some(cur) = st.cursor.as_mut() {
+                                cur.update(&c, &qh);
                             }
                         }
                         Ok(proto::Msg::Destroy(id)) => {

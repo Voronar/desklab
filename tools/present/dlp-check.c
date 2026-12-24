@@ -195,7 +195,7 @@ static void dump_ppm(const struct ibuf *b, unsigned long long seq) {
 }
 
 /* SEQ=1: the frame shows a tools/wlsync window filled with one color that
- * encodes its frame counter (R | G << 8, B = 0xA5). Sample a grid in the
+ * encodes its frame counter (12 bits: B = 0x4., R = 0x2., G = 0x3., lowest first). Sample a grid in the
  * middle of the output: every sample must be the same frame (else the
  * compositor read a half-drawn buffer), and the counter must never go back
  * (else it read a buffer the client had not finished re-rendering). */
@@ -208,8 +208,8 @@ static void seq_check(const struct ibuf *b, unsigned long long seq) {
 			size_t x = (size_t)b->w * (35 + gx * 30 / 7) / 100, y = (size_t)b->h * (35 + gy * 30 / 7) / 100;
 			const uint8_t *p = px + (y * b->w + x) * 4;
 			unsigned r = p[b->rgba ? 0 : 2], g = p[1], bl = p[b->rgba ? 2 : 0];
-			if (bl != 0xA5) { nother++; continue; }
-			unsigned v = r | g << 8;
+			if (bl >> 4 != 4 || r >> 4 != 2 || g >> 4 != 3) { nother++; continue; }
+			unsigned v = (bl & 15) | (r & 15) << 4 | (g & 15) << 8;
 			if (!nmark++) v0 = v;
 			else if (v != v0) differ++;
 		}
@@ -224,7 +224,7 @@ static void seq_check(const struct ibuf *b, unsigned long long seq) {
 		return;
 	}
 	if (sq.have) {
-		int d = (int16_t)(uint16_t)(v0 - sq.last);
+		int d = (int)((v0 - sq.last + 2048) & 4095) - 2048;
 		if (d < 0) {
 			if (sq.regress++ < 5) {
 				printf("dlp-check: SEQ regression at seq %llu: 0x%04x after 0x%04x\n", seq, v0, sq.last);

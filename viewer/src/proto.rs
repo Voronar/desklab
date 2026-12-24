@@ -12,6 +12,7 @@ pub const OUTPUT: u32 = 5;
 pub const IMPORT: u32 = 0x81;
 pub const PRESENT: u32 = 0x82;
 pub const DESTROY: u32 = 0x83;
+pub const CURSOR: u32 = 0x84;
 
 pub const DISCARDED: u32 = 0x100;
 pub const REPLACED: u32 = 0x200;
@@ -97,8 +98,22 @@ pub struct Present {
     pub t_ready_ns: u64,
 }
 
+/// The guest's pointer; `image` (premultiplied ARGB8888, no padding) only when it is new.
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    pub visible: bool,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub image: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub enum Msg {
+    Cursor(Cursor),
     Import(Import),
     Present(Present),
     Destroy(u32),
@@ -140,6 +155,24 @@ pub fn parse(b: &[u8]) -> Result<Msg, String> {
                 n_planes,
                 modifier: u64_at(b, 32),
                 planes,
+            }))
+        }
+        CURSOR => {
+            need(40)?;
+            let (flags, width, height) = (u32_at(b, 8), u32_at(b, 12), u32_at(b, 16));
+            let image = if flags & 2 != 0 {
+                if width == 0 || height == 0 || width > 512 || height > 512 {
+                    return Err(format!("CURSOR of {width}x{height}"));
+                }
+                let n = width as usize * height as usize * 4;
+                need(40 + n)?;
+                Some(b[40..40 + n].to_vec())
+            } else {
+                None
+            };
+            Ok(Msg::Cursor(Cursor {
+                visible: flags & 1 != 0, width, height, x: u32_at(b, 20) as i32, y: u32_at(b, 24) as i32,
+                screen_width: u32_at(b, 28), screen_height: u32_at(b, 32), image,
             }))
         }
         PRESENT => {

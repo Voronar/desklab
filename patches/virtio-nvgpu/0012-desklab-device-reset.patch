@@ -1,0 +1,193 @@
+desklab 0.1: drop everything of a guest whose device is reset
+
+A guest that crashes, or is reset from outside, closes nothing. The backend was
+not told, and kept its RM clients (video memory, GPU work that may still write
+to the guest's RAM), its exports and its fences, for each crash. It now takes
+RESET_DEVICE (QEMU: 0003), ends its relay threads and starts over; the viewer
+stays and keeps the last picture.
+Applies after 0001-0011.
+
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -197,6 +197,10 @@
+         self.clear(&mut live, shm_offset, len)
+     }
+ 
++    fn reset(&self) {
++        self.live.lock().unwrap().clear();
++    }
++
+     fn place_pool(&self, offset: u64, len: u64, fd: RawFd, addr: u64) -> device::error::Result<()> {
+         // On the aperture, fd_offset is the pool's host address as well as
+         // its offset in the file: UVM takes the mapping nowhere else.
+@@ -243,6 +247,8 @@
+     wake: Arc<EventFd>,
+     /// desklab: stops the present relay together with the pump.
+     relay_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
++    /// desklab: joined on drop, so nothing of an old session reaches the next.
++    threads: Vec<std::thread::JoinHandle<()>>,
+ }
+ 
+ impl EventControl {
+@@ -267,6 +273,9 @@
+         }
+         self.tx.take();
+         self.notify();
++        for t in self.threads.drain(..) {
++            let _ = t.join();
++        }
+     }
+ }
+ 
+@@ -798,29 +807,35 @@
+             // its life.
+             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+             let relay_stop = Some(stop.clone());
++            let mut threads = Vec::new();
+             if let Some(link) = self.nvidia.lock().expect("backend mutex").present_link() {
+                 let (s, v, m) = (stop.clone(), vring.clone(), mem.clone());
+-                if let Err(e) = std::thread::Builder::new()
++                match std::thread::Builder::new()
+                     .name("nvgpu-present".into())
+                     .spawn(move || present_relay(link, s, v, m))
+                 {
+-                    log::error!("present relay would not start: {e}");
++                    Ok(t) => threads.push(t),
++                    Err(e) => log::error!("present relay would not start: {e}"),
+                 }
+             }
+             {
+                 let fences = self.nvidia.lock().expect("backend mutex").fence_watch();
+                 let (s, v, m) = (stop.clone(), vring.clone(), mem.clone());
+-                if let Err(e) = std::thread::Builder::new()
++                match std::thread::Builder::new()
+                     .name("nvgpu-fences".into())
+                     .spawn(move || fence_relay(fences, s, v, m))
+                 {
+-                    log::error!("fence relay would not start: {e}");
++                    Ok(t) => threads.push(t),
++                    Err(e) => log::error!("fence relay would not start: {e}"),
+                 }
+             }
+             std::thread::Builder::new()
+                 .name("nvgpu-events".into())
+                 .spawn(move || event_pump(rx, pump_wake, vring, mem))
+-                .map(|_| self.watches = Some(EventControl { tx: Some(tx), wake, relay_stop }))
++                .map(|t| {
++                    threads.push(t);
++                    self.watches = Some(EventControl { tx: Some(tx), wake, relay_stop, threads })
++                })
+                 .unwrap_or_else(|e| log::error!("event pump would not start: {e}"));
+         }
+         let Some(tx) = self.watches.as_ref() else {
+@@ -942,6 +957,16 @@
+             // backend can answer the guest before QEMU has placed the
+             // mapping, and the guest touches an empty part of the BAR.
+             | VhostUserProtocolFeatures::REPLY_ACK
++            // desklab: a guest that crashes closes nothing; see `reset_device`.
++            | VhostUserProtocolFeatures::RESET_DEVICE
++    }
++
++    // desklab: the queues are stopped. The relays go first: they hold copies of
++    // the old session's descriptors, and signals for fence ids the next session
++    // will use again. The next message starts them anew.
++    fn reset_device(&mut self) {
++        self.watches = None;
++        self.nvidia.lock().expect("backend mutex").reset();
+     }
+ 
+     // desklab: QEMU's generic vhost-user device sizes its shared-memory BAR
+@@ -1210,6 +1235,7 @@
+             tx: Some(tx),
+             wake: wake.clone(),
+             relay_stop: None,
++            threads: Vec::new(),
+         };
+         let (started, tid) = channel();
+         let pump_mem = mem.clone();
+@@ -1355,6 +1381,7 @@
+             tx: Some(tx),
+             wake: wake.clone(),
+             relay_stop: None,
++            threads: Vec::new(),
+         };
+         let (done, stopped) = channel();
+         let pump = std::thread::spawn(move || {
+@@ -1395,6 +1422,7 @@
+             tx: Some(tx),
+             wake: wake.clone(),
+             relay_stop: None,
++            threads: Vec::new(),
+         };
+         let (started, tid) = channel();
+         let pump = std::thread::spawn(move || {
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -897,6 +897,38 @@
+         self.handles.drain_all();
+     }
+ 
++    /// desklab: the guest's device was reset, by a reboot, a crash or its driver
++    /// unloading. A guest that crashed closed nothing, and its GPU work may
++    /// still write to memory that the next kernel owns, so everything goes now.
++    /// What the transport and the command line set stays.
++    pub fn reset(&mut self) {
++        if self.msg_counts.is_empty() {
++            return; // nothing served since the last one: a driver starting
++        }
++        log::info!("device reset: dropping the guest's {} handle(s)", self.handles.len());
++        // The VMM has emptied the window already, so ask for no unmaps.
++        let window = self.window.take();
++        if let Some(w) = &window {
++            w.reset();
++        }
++        self.teardown();
++        let mut new = Self::with_default_zones();
++        if let Some(v) = self.driver {
++            new.set_host_driver_version(v).expect("accepted at the start");
++        }
++        new.caps = self.caps;
++        new.vram = crate::vram::Vram::new(Some(self.vram.limit_mib()).filter(|&m| m > 0));
++        new.window = window;
++        new.guest_ram = self.guest_ram.take();
++        new.fences = self.fences.clone();
++        new.presenter = self.presenter.take();
++        if let Some(p) = new.presenter.as_mut() {
++            p.forget_all();
++        }
++        std::mem::swap(&mut new.host, &mut self.host);
++        *self = new;
++    }
++
+     // ------------------------------------------------------------------
+     // Top-level dispatch
+     // ------------------------------------------------------------------
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -509,6 +509,14 @@
+         }
+     }
+ 
++    /// The guest is gone without closing anything (device reset).
++    pub fn forget_all(&mut self) {
++        let keys: Vec<_> = self.buffers.keys().copied().collect();
++        for (o, h) in keys {
++            self.forget(o, h);
++        }
++    }
++
+     /// The guest closed a whole host file: every export made through it goes.
+     pub fn forget_owner(&mut self, owner: u32) {
+         let keys: Vec<_> = self.buffers.keys().filter(|k| k.0 == owner).copied().collect();
+--- a/device/src/shm.rs
++++ b/device/src/shm.rs
+@@ -673,6 +673,9 @@
+     /// access reach no mapping at all in a range the memory slot still covers.
+     fn withdraw(&self, shm_offset: u64, len: u64) -> Result<()>;
+ 
++    /// desklab: the device was reset, and the VMM has emptied the window itself.
++    fn reset(&self) {}
++
+     /// Have the VMM map `len` bytes of a UVM file at host address `addr`,
+     /// which is also the file offset, and back `offset` within the aperture
+     /// with it. See `nvidia/aperture.rs`. A transport with no aperture says so.

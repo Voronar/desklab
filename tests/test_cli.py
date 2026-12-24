@@ -79,9 +79,9 @@ class Checks(unittest.TestCase):
         self.assertEqual(checks.png_colours(png(80, 80, lambda x, y: bytes((x, y, 0))))[2], 100)
 
     def test_log_problems_are_named_by_message(self):
-        found = checks.log_problems([("guest", "ok\n[1] x: no free hold slot\n[2] BUG: bad", checks.BAD_GUEST),
+        found = checks.log_problems([("guest", "ok\n[1] x: the host never released buffer 3\n[2] BUG: bad", checks.BAD_GUEST),
                                      ("backend", "[t INFO  a] error count 0", checks.BAD_BACKEND)])
-        self.assertEqual(set(found), {"guest: no free hold slot", "guest: BUG:"})
+        self.assertEqual(set(found), {"guest: never released buffer", "guest: BUG:"})
 
     def judge(self, known, error):
         def fn():

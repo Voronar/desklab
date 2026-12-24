@@ -82,6 +82,10 @@ Pop has no unattended installer.
 ./desklab test full nixos       # about 3 minutes
 ```
 
+The tests open no window on your desktop: the viewer runs on a private, invisible GNOME Shell. Only `./desklab test perf` shows its window, because it measures your real screen. It opens in the right half of the screen and doesn't ask about shortcuts, but each new window takes the keyboard focus.
+
+The viewer's window can be resized by its edges and corners (just outside the picture), tiled and maximized; the picture is scaled and keeps its shape.
+
 `./desklab test full` without a name tests every guest in `guests/`, so name the ones you installed. Keep the host's screen on and unlocked while a guest runs: if the GPU goes to sleep, the guest can stop for good.
 
 ## When something fails

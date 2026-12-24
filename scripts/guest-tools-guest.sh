@@ -77,10 +77,18 @@ mkdir -p /etc/glvnd/egl_vendor.d /etc/vulkan/icd.d /etc/vulkan/implicit_layer.d 
 cp "$opt/share/glvnd/egl_vendor.d/10_nvidia.json" /etc/glvnd/egl_vendor.d/
 cp "$opt/share/vulkan/icd.d/nvidia_icd.json" /etc/vulkan/icd.d/
 cp "$opt/share/vulkan/implicit_layer.d/nvidia_layers.json" /etc/vulkan/implicit_layer.d/
-# GBM, X and wayland2 platforms from the host. 10_nvidia_wayland.json stays with the
-# distro's libnvidia-egl-wayland1 package.
+# GBM and X platforms from the host. 10_nvidia_wayland.json stays with the distro's
+# egl-wayland package. NVIDIA prefers the newer egl-wayland2 (09_nvidia_wayland2.json), which
+# starts a frame only when the last one is reported as shown; here that report comes a few ms
+# into the refresh, and programs drop to half rate for seconds at a time (docs/exp-findings.md).
+# So it is used only when the older one is missing.
+v1=$(ls /usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json 2>/dev/null || true)
+[ -z "$v1" ] || rm -f /etc/egl/egl_external_platform.d/09_nvidia_wayland2.json
 for j in "$gt"/egl/*.json; do
-  case ${j##*/} in 10_nvidia_wayland.json) continue ;; esac
+  case ${j##*/} in
+    10_nvidia_wayland.json) continue ;;
+    09_nvidia_wayland2.json) [ -z "$v1" ] || continue ;;
+  esac
   cp "$j" /etc/egl/egl_external_platform.d/
 done
 cp "$opt/lib/nvidia-application-profiles-$NV_VER-rc" /usr/share/nvidia/

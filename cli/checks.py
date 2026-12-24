@@ -2,11 +2,13 @@
 
 quick  no VM: sources, unit tests, message formats
 smoke  one guest: starts, right driver and mode, input, picture, clean shutdown
-full   smoke plus frame correctness, browser, viewer restart, guest reboot
+full   smoke plus frame correctness, browser, viewer restart, hidden window, guest reboot and crash
 perf   frame rate and latency, guest and host back to back (only when asked for)
 
 Guests run on a throwaway overlay. A check is a function that returns a short detail string
 (or (detail, metrics)), and raises Failed. Nothing here blanks, locks or suspends the host.
+The viewer's window opens on a desktop of its own that nobody sees (private_screen); only
+perf, which measures the real panel, opens it on yours.
 """
 import concurrent.futures as cf
 import contextlib
@@ -85,7 +87,7 @@ def q_formats():
         c = {k: int(v) for k, v in (x.split() for x in sh(f"{d}/layout").stdout.splitlines())}
     types = {k: v for k, v in c.items() if k.startswith("DLP_")}
     sizes = {"dlp_hello": 16, "dlp_frame_done": 16, "dlp_release": 16, "dlp_presented": 32, "dlp_output": 16,
-             "dlp_import": 72, "dlp_present": 40, "dlp_destroy": 16}  # what both Rust sides write and require
+             "dlp_import": 72, "dlp_present": 40, "dlp_destroy": 16, "dlp_cursor": 40}  # what both Rust sides write and require
     bad = [f"{k} is {c['sizeof.' + k]} bytes, Rust has {v}" for k, v in sizes.items() if c["sizeof." + k] != v]
     for path, prefix in (("viewer/src/proto.rs", ""), ("upstream/virtio-nvgpu/device/src/present.rs", "DLP_")):
         rust = {k: int(v, 0) for k, v in
@@ -189,6 +191,27 @@ print(*sorted(seen))
     out, _ = p.communicate(timeout=15)
     need(out.split() == ["key", "pointer"], f"arrived: {out.strip() or 'nothing'}")
     return "key and pointer events arrive"
+
+
+def g_pointer(g):
+    """The guest hands its pointer to the host: it is on the cursor plane where we put it, and
+    the viewer has its image."""
+    line = wait_desktop(g)
+    w, h = map(int, re.search(r"on, (\d+)x(\d+)@", line).groups())
+    for x, y in ((8000, 12000), (20000, 24000)):
+        with g.control() as q:
+            for d in (-300, 0):  # hidden pointers come back on motion
+                q.cmd("input-send-event", events=[{"type": "abs", "data": {"axis": a, "value": v + d}}
+                                                  for a, v in (("x", x), ("y", y))])
+                time.sleep(0.4)
+        state = g.ssh("sudo sh -c 'cat /sys/kernel/debug/dri/*/state'").stdout
+        at = re.search(r"^plane\[\d+\]: plane-1\n\tcrtc=crtc-0\n.*?crtc-pos=(\d+)x(\d+)([+-]\d+)([+-]\d+)", state, re.M | re.S)
+        need(at, "the guest's desktop draws the pointer itself")
+        off = (x * w // 32767 - int(at[3]), y * h // 32767 - int(at[4]))
+        need(all(-2 <= o <= 128 for o in off), f"the pointer's image is {off} away from the pointer")
+    images = re.findall(r"^viewer: pointer image (\d+x\d+)", g.log("viewer.log").read_text(errors="replace"), re.M)
+    need(images, "the viewer has no image of it")
+    return f"drawn by the host, {images[-1]}"
 
 
 def _quote(s):
@@ -378,6 +401,48 @@ def g_viewer_restart(g):
     return f"frames on screen after each of 3 restarts: {counts}"
 
 
+def kms_stats(g):
+    """The guest display's counters since it booted."""
+    text = g.ssh("cat /sys/module/virtio_gpu_nv/parameters/kms_stats").stdout
+    return {k: int(v) for k, v in re.findall(r"(\w+) (\d+)", text)}
+
+
+def g_hidden(g):
+    """A viewer whose window gets no frame callbacks (hidden, or the host's screen off): the guest
+    slows down but goes on, and never gets a buffer back that the host still holds."""
+    _put_tool(g, "wlsync")
+    _wlsync(g, "FULL=1 ITER=400", 25)
+    try:
+        g.stop_viewer()
+        g.start_viewer("hidden.csv", {"DLP_NO_CALLBACKS": "1"})
+        time.sleep(1.5)
+        a = kms_stats(g)
+        time.sleep(5)
+        b = kms_stats(g)
+        g.stop_viewer()
+        g.start_viewer("shown.csv")
+        time.sleep(2.5)
+        g.stop_viewer()
+    finally:
+        g.ssh("pkill -x wlsync; true", check=False)
+        g.stop_viewer()
+        g.start_viewer()
+    fps = (b["flips"] - a["flips"]) / 5
+    need(3 <= fps <= 30, f"{fps:.0f} fps while hidden, expected about 10")
+    need(b["forced"] == a["forced"], f"{b['forced'] - a['forced']} flips without the host's release while hidden")
+    shown = len(viewer_rows(g.log("shown.csv")))
+    need(shown >= 60, f"only {shown} frames once shown again")
+    return f"{fps:.0f} fps while hidden, {shown} frames in 2.5 s once shown again"
+
+
+def g_ownership(g):
+    """No flip so far gave the desktop a buffer that the host still held."""
+    s = kms_stats(g)
+    need(s.get("flips"), f"no display counters: {s}")
+    need(not s["forced"] and not s["dropped"], f"{s['forced']} flips forced, {s['dropped']} dropped, of {s['flips']}")
+    return f"{s['flips']} flips, none before the host's release; {s['watchdog']} not paced by the host"
+
+
 def crc_table(text):
     return dict(re.findall(r"seq (\d+) buffer \d+ crc (0x[0-9a-f]+)", text))
 
@@ -428,7 +493,32 @@ def g_reboot(g):
     return f"back in {took:.0f} s at {after}; {seq(g, 2000, 300)}"
 
 
-BAD_GUEST = r"BUG:|WARNING:|Oops|Call Trace|soft lockup|no free hold slot|hung_task|blocked for more than"
+def g_hard_reset(g, times=2):
+    """The guest is cut off mid-work, as in a crash: the host drops everything it had, and it comes back."""
+    held = []
+    for _ in range(times):
+        boot = g.ssh("cat /proc/sys/kernel/random/boot_id").stdout
+        with g.control() as q:
+            q.cmd("system_reset")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 60:
+            need(g.running(), "QEMU exited: " + g._tail("qemu.log"))
+            p = g.ssh("cat /proc/sys/kernel/random/boot_id", timeout=5, check=False)
+            if p.returncode == 0 and p.stdout != boot:
+                break
+            time.sleep(1)
+        else:
+            raise Failed("no answer 60 s after the reset")
+        wait_desktop(g)
+        time.sleep(3)
+        log = g.log("backend.log").read_text(errors="replace")
+        held.append(int(re.findall(r"device reset: dropping the guest's (\d+) handle", log)[-1]))
+    # Each session leaves about as much behind; what is dropped must not add up.
+    need(held[-1] < 1.5 * held[0] + 50, f"handles dropped at each reset: {held}")
+    return f"back {times} times; handles dropped {held}; {seq(g, 2000, 300)}"
+
+
+BAD_GUEST = r"BUG:|WARNING:|Oops|Call Trace|soft lockup|never released buffer|flip_done timed out|hung_task|blocked for more than"
 BAD_BACKEND = r" ERROR |panicked|event_vq full"
 BAD_QEMU = r"kvm run failed|error:|Assertion"
 
@@ -470,7 +560,8 @@ def g_shutdown(g):
 
 SMOKE = {"desktop": g_desktop, "driver": g_driver, "mode": g_mode, "input": g_input, "picture": g_picture}
 FULL = SMOKE | {"seq-light": g_seq_light, "seq-heavy": g_seq_heavy, "tabs": g_tabs,
-                "viewer-restart": g_viewer_restart, "logs": g_logs, "crc": g_crc, "reboot": g_reboot}
+                "pointer": g_pointer, "viewer-restart": g_viewer_restart, "hidden": g_hidden, "ownership": g_ownership, "logs": g_logs,
+                "crc": g_crc, "reboot": g_reboot, "hard-reset": g_hard_reset, "ownership-end": g_ownership}
 END = {"logs-end": g_logs, "shutdown": g_shutdown}
 
 
@@ -649,10 +740,65 @@ def run_guest(out, tier, name):
     return save(out, tier, name, rows, t0)
 
 
+# A bus of its own, so nothing of the user's session is reachable from the private desktop.
+BUS_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+"""
+
+
 @contextlib.contextmanager
-def undisturbed():
-    """Being told to stop still cleans up, and GNOME doesn't blank the screen for being idle
-    meanwhile (that stops the frames, and a sleeping GPU can kill the guest)."""
+def private_screen():
+    """A headless GNOME Shell with a virtual 120 Hz monitor, which the viewer and other Wayland
+    programs started meanwhile use. Windows on the user's desktop would get in the way, and one
+    hidden behind others gets no frames."""
+    if not (shutil.which("gnome-shell") and shutil.which("dbus-run-session")):
+        print("  (no gnome-shell for a private screen: the viewer opens on your desktop)")
+        yield
+        return
+    d = BUILD / "run/screen"
+    sock = d / "rt/desklab-test"
+    (d / "rt").mkdir(parents=True, exist_ok=True)
+    (d / "rt").chmod(0o700)
+    (d / "bus.conf").write_text(BUS_CONF)
+    sock.unlink(missing_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+    env |= {f"XDG_{k}_HOME": str(d / "home" / k.lower()) for k in ("CONFIG", "DATA", "CACHE", "STATE")}
+    env |= {"XDG_RUNTIME_DIR": str(d / "rt"), "GSETTINGS_BACKEND": "memory"}
+    with open(d / "screen.log", "wb") as log:
+        p = subprocess.Popen(["dbus-run-session", f"--config-file={d / 'bus.conf'}", "--", "gnome-shell", "--headless",
+                              "--no-x11", f"--wayland-display={sock.name}", "--virtual-monitor", "2560x1440@120"],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
+    old = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "DLP_ASSUME_VSYNC")}
+    try:
+        t0 = time.monotonic()
+        while b"GNOME Shell started" not in (d / "screen.log").read_bytes():
+            if p.poll() is not None or time.monotonic() - t0 > 20:
+                raise Error(f"the private screen did not start; see {(d / 'screen.log').relative_to(ROOT)}")
+            time.sleep(0.2)
+        os.environ |= {"XDG_RUNTIME_DIR": str(d / "rt"), "WAYLAND_DISPLAY": sock.name, "DLP_ASSUME_VSYNC": "1"}
+        os.environ.pop("DISPLAY", None)
+        yield
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
+@contextlib.contextmanager
+def undisturbed(on_desktop=False):
+    """Being told to stop still cleans up; GNOME doesn't blank the screen for being idle
+    meanwhile (that stops the frames, and a sleeping GPU can kill the guest); no window and no
+    question about host shortcuts appears on the user's desktop. With on_desktop the windows do,
+    in the right half of the screen."""
     def stop(*_):
         raise SystemExit("stopped")
     old = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
@@ -661,9 +807,14 @@ def undisturbed():
         awake = subprocess.Popen(["gnome-session-inhibit", "--inhibit", "idle", "--reason", "desklab tests",
                                   "--inhibit-only"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
+    ours = {"DLP_NO_INHIBIT": "1"} | ({"DLP_RIGHT_HALF": "1"} if on_desktop else {})
+    os.environ |= ours
     try:
-        yield
+        with contextlib.nullcontext() if on_desktop else private_screen():
+            yield
     finally:
+        for k in ours:
+            os.environ.pop(k, None)
         if awake:
             awake.terminate()
             awake.wait()
@@ -685,7 +836,7 @@ def run(tier, guests, do_compare):
         if tier == "quick":
             data = run_quick(out)
         else:
-            with undisturbed():
+            with undisturbed(on_desktop=tier == "perf"):
                 data = run_guest(out, tier, g)
         results.append(data)
         if do_compare:

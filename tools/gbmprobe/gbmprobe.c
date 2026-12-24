@@ -20,7 +20,7 @@
  *   CHECK (1: print a CRC per frame in dlp-check's byte order; use AR24),
  *   SEQ0 (first seq number), LOAD (N > 0: instead of the pattern, a
  *   full-frame shader looping N times per pixel that ends in one colour
- *   encoding the frame number, R | G << 8 with B = 0xA5, as tools/wlsync
+ *   encoding the frame number, as tools/wlsync
  *   draws; dlp-check SEQ=1 then sees any frame read before the GPU finished).
  */
 #define _GNU_SOURCE
@@ -130,7 +130,8 @@ static void load_init(int iter) {
 }
 static void draw_load(uint32_t f, uint32_t w, uint32_t h) {
 	glViewport(0, 0, (GLsizei)w, (GLsizei)h);
-	glUniform4f(load_col, (float)(f & 0xff) / 255.0f, (float)((f >> 8) & 0xff) / 255.0f, (float)0xA5 / 255.0f, 1.0f);
+	glUniform4f(load_col, (float)(0x20 | (f >> 4 & 15)) / 255.0f, (float)(0x30 | (f >> 8 & 15)) / 255.0f,
+		    (float)(0x40 | (f & 15)) / 255.0f, 1.0f);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 

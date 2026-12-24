@@ -13,11 +13,6 @@ tests = [
 why = "They need a GPU mapping window that the test setup doesn't provide (\"no SHM offset\"); same failures before our later patches."
 
 [[known]]
-check = "mode"
-guest = "pop"
-why = "COSMIC restores the 60 Hz it saved before the guest had a 120 Hz mode (milestone 6)."
-
-[[known]]
 check = "logs"
 tests = ["backend: event_vq full"]
 sometimes = true

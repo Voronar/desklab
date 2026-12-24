@@ -1,0 +1,110 @@
+desklab 0.1: every mode has the host's refresh
+
+The virtual output offered the standard 60 Hz list besides one mode at the host's
+refresh, though the host paces all of them alike. COSMIC restored a saved 60 Hz mode.
+
+Also a longer vertical blank in every mode (kms_vblank_us, 3.5 ms): compositors hand
+over a frame as late as they dare (KWin: 1 ms before the vblank they expect), and ours
+then has to reach the host's compositor. They take the blank off their deadline.
+Applies after 0001-0013.
+
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -5487,6 +5487,16 @@
+ module_param_named(kms_lag, nvgpu_kms_lag, int, 0644);
+ MODULE_PARM_DESC(kms_lag, "desklab: flip events name the host vblank this many refreshes before the latest (0-4, default 0)");
+ 
++/* A compositor hands its frame over as late as it dares before the next vblank;
++ * KWin holds it until 1 ms before. From here it still has to reach the host's
++ * compositor, which starts on that vblank's picture ahead of it. Compositors take
++ * the mode's vertical blank off their deadline, so a longer one gets the frame here
++ * in time: KDE 98-112 fps without, 115-119 with 3.5 ms (120 Hz, real screen).
++ * Read when the modes are probed. */
++static int nvgpu_kms_vblank_us = 3500;
++module_param_named(kms_vblank_us, nvgpu_kms_vblank_us, int, 0644);
++MODULE_PARM_DESC(kms_vblank_us, "desklab: least vertical blank of the modes, us (default 3500, 0: the standard timings)");
++
+ #define NVGPU_KMS_HELD 6
+ 
+ struct nvgpu_kms_held {
+@@ -5564,10 +5574,12 @@
+   n = !kms ? sysfs_emit(buf, "no device\n")
+            : sysfs_emit(buf,
+                         "flips %llu presents %llu host %llu timer %llu "
+-                        "watchdog %llu forced %llu dropped %llu errors %llu\n",
++                        "watchdog %llu forced %llu dropped %llu errors %llu "
++                        "refresh_us %u\n",
+                         kms->n_flips, kms->n_presents, kms->n_host_done,
+                         kms->n_timer_done, kms->n_watchdog, kms->n_forced,
+-                        kms->n_dropped, kms->n_present_err);
++                        kms->n_dropped, kms->n_present_err,
++                        kms->vbl_per / 1000);
+   mutex_unlock(&nvgpu_kms_stats_lock);
+   return n;
+ }
+@@ -6058,26 +6070,50 @@
+   schedule_work(&kms->hotplug_work);
+ }
+ 
++/* The host paces every mode at its own refresh, so that is the one refresh to
++ * offer: a compositor told 60 Hz animates for 60 while it is asked for 120
++ * frames, and COSMIC goes back to a 60 Hz mode it saved once. */
+ static int nvgpu_kms_get_modes(struct drm_connector *connector) {
+   struct nvgpu_kms *kms = container_of(connector, struct nvgpu_kms, connector);
+   u32 ns = nvgpu_kms_hz > 0 ? NSEC_PER_SEC / nvgpu_kms_hz
+                             : READ_ONCE(kms->dri->dev->host_refresh_ns);
+-  int n = drm_add_modes_noedid(connector, 3840, 2160);
+-  struct drm_display_mode *m = NULL;
++  struct drm_display_mode *m, *next, *seen;
++  u32 blank;
++  int n;
+ 
+-  /* The standard list has 60 Hz already. */
+-  if (ns && abs((int)ns - 16666667) > 50000)
+-    m = drm_cvt_mode(connector->dev, nvgpu_kms_width, nvgpu_kms_height,
+-                     DIV_ROUND_CLOSEST(NSEC_PER_SEC, ns), true, false, false);
+-  if (!m) {
+-    drm_set_preferred_mode(connector, nvgpu_kms_width, nvgpu_kms_height);
+-    return n;
+-  }
+-  /* CVT rounds the pixel clock; give it the exact refresh (kHz). */
+-  m->clock = DIV_ROUND_CLOSEST_ULL((u64)m->htotal * m->vtotal * 1000000, ns);
+-  m->type |= DRM_MODE_TYPE_PREFERRED;
+-  drm_mode_probed_add(connector, m);
+-  return n + 1;
++  if (!ns)
++    ns = 16666667;
++  blank = min_t(u32, clamp(READ_ONCE(nvgpu_kms_vblank_us), 0, 8000) * NSEC_PER_USEC, ns / 2);
++  m = drm_cvt_mode(connector->dev, nvgpu_kms_width, nvgpu_kms_height,
++                   DIV_ROUND_CLOSEST(NSEC_PER_SEC, ns), true, false, false);
++  if (m) {
++    m->type |= DRM_MODE_TYPE_PREFERRED;
++    drm_mode_probed_add(connector, m);
++  }
++  drm_add_modes_noedid(connector, 3840, 2160);
++  n = 0;
++  list_for_each_entry_safe(m, next, &connector->probed_modes, head) {
++    bool dup = false;
++
++    list_for_each_entry(seen, &connector->probed_modes, head) {
++      if (seen == m)
++        break;
++      dup |= seen->hdisplay == m->hdisplay && seen->vdisplay == m->vdisplay;
++    }
++    if (dup || (m->flags & DRM_MODE_FLAG_INTERLACE)) {
++      list_del(&m->head);
++      drm_mode_destroy(connector->dev, m);
++      continue;
++    }
++    /* Nothing scans it out: only the refresh (clock in kHz) and the length of
++     * the vertical blank have to be right. */
++    if (blank)
++      m->vtotal = max_t(u32, m->vtotal,
++                        DIV_ROUND_UP_ULL((u64)m->vdisplay * ns, ns - blank));
++    m->clock = DIV_ROUND_CLOSEST_ULL((u64)m->htotal * m->vtotal * 1000000, ns);
++    n++;
++  }
++  return n;
+ }
+ 
+ static const struct drm_connector_helper_funcs nvgpu_kms_connector_helper_funcs = {

@@ -1,0 +1,727 @@
+desklab 0.1: a flip completes only when the host has released the previous buffer
+
+Pace and ownership were one condition. The 100 ms watchdog completed flips whose
+previous buffer the host still showed, and with all hold slots full the driver
+declared every buffer free. Now a timer can only stand in for the host's request
+for a frame; the RELEASE is always waited for, for up to kms_release_ms (5 s), as
+the DRM core gives up at 10 s. The present's reply says whether a viewer that
+connected since holds the previous frame (0009 sends it that frame), and a
+RELEASE that beats the reply is kept. Counters: parameters/kms_stats.
+
+Backend: buffer releases and fence signals have the last eighth of the event
+queue to themselves; waiting pace and timing events are merged; pending guest
+fences are capped.
+Applies after 0001-0012.
+
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -40,7 +40,7 @@
+ use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT};
+ use virtio_bindings::bindings::virtio_config::{VIRTIO_F_NOTIFY_ON_EMPTY, VIRTIO_F_VERSION_1};
+ use virtio_bindings::bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+-use virtio_queue::QueueOwnedT;
++use virtio_queue::{QueueOwnedT, QueueT};
+ use vm_memory::{
+     Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryBackend,
+     GuestMemoryLoadGuard, GuestMemoryMmap, GuestMemoryRegion,
+@@ -299,9 +299,29 @@
+     mem: &GuestMemoryAtomic<GuestMemoryMmap>,
+     handle: u32,
+ ) -> bool {
++    // desklab: these can come in bursts and are repeated until believed. Fence
++    // signals and buffer releases come once and hold up a frame, so the last
++    // eighth of the queue is theirs.
++    let size = vring.get_ref().get_queue().size();
++    if size >= 64 && room(vring, mem).unwrap_or(0) <= size / 8 {
++        return false;
++    }
+     push_bytes_no_kick(vring, mem, &event_ready_bytes(handle))
+ }
+ 
++/// desklab: how many buffers the guest has posted; None while the queue is
++/// stopped, as it is between a reset and the driver's start.
++fn room(vring: &VringRwLock, mem: &GuestMemoryAtomic<GuestMemoryMmap>) -> Option<u16> {
++    let guard = mem.memory();
++    let vr = vring.get_ref();
++    let q = vr.get_queue();
++    if !q.ready() {
++        return None;
++    }
++    let avail = q.avail_idx(&*guard, std::sync::atomic::Ordering::Acquire).ok()?;
++    Some((avail - std::num::Wrapping(q.next_avail())).0)
++}
++
+ /// desklab: put any one message on the event queue (EventReady or
+ /// PresentEvent). False when the guest has posted no buffer.
+ fn push_bytes_no_kick(
+@@ -594,7 +614,7 @@
+                 if !undelivered.is_empty() || !push_event_no_kick(&vring, &mem, handle) {
+                     undelivered.push(key);
+                     full_hits += 1;
+-                    if last_full_warn.elapsed() >= FULL_WARN_INTERVAL {
++                    if room(&vring, &mem).is_some() && last_full_warn.elapsed() >= FULL_WARN_INTERVAL {
+                         log::warn!(
+                             "event pump: event_vq full ({full_hits} deferred, pending={})",
+                             undelivered.len()
+@@ -620,7 +640,7 @@
+ /// FRAME_DONE, RELEASE and PRESENTED into `PresentEvent` messages on the
+ /// event queue as they arrive. It takes only the presenter's socket lock,
+ /// never the backend's, which is held across guest ioctls. Events that meet a
+-/// full queue wait here, in order, and are retried every millisecond.
++/// full queue wait here, releases first, and are retried every millisecond.
+ fn present_relay(
+     link: Arc<Mutex<device::present::ViewerLink>>,
+     stop: Arc<std::sync::atomic::AtomicBool>,
+@@ -657,7 +677,8 @@
+                 std::slice::from_raw_parts(&m as *const PresentEventMsg as *const u8, size_of::<PresentEventMsg>())
+             };
+             if !push_bytes_no_kick(&vring, &mem, bytes) {
+-                if last_full_warn.elapsed() >= Duration::from_secs(5) {
++                device::present::coalesce(&mut pending);
++                if room(&vring, &mem).is_some() && last_full_warn.elapsed() >= Duration::from_secs(5) {
+                     log::warn!("present relay: event_vq full, {} event(s) waiting", pending.len());
+                     last_full_warn = Instant::now();
+                 }
+--- a/device/src/fence.rs
++++ b/device/src/fence.rs
+@@ -83,6 +83,10 @@
+     sync_fence_info: u64,
+ }
+ 
++/// Fences the guest may have pending: each is a descriptor here. A desktop
++/// under load has tens.
++const MAX_PENDING: usize = 1024;
++
+ #[derive(Default, Debug, Clone, Copy)]
+ pub struct FenceStats {
+     pub created: u64,
+@@ -95,6 +99,8 @@
+     /// WAITs on the pre-signalled stub.
+     pub waits_stub: u64,
+     pub peak_pending: usize,
++    /// CREATEs refused at MAX_PENDING.
++    pub refused: u64,
+ }
+ 
+ /// What the watcher thread and the request path share.
+@@ -188,6 +194,13 @@
+         if req.fence_id == 0 {
+             return Err(io::Error::from_raw_os_error(libc::EINVAL));
+         }
++        {
++            let mut g = self.inner.lock().unwrap();
++            if g.pending.len() >= MAX_PENDING {
++                g.stats.refused += 1;
++                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
++            }
++        }
+         let mut p = SemsurfFenceCreate {
+             fence_context_handle: req.ctx_handle,
+             timeout_value_ms: req.timeout_ms,
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -454,9 +454,10 @@
+             return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::ENODEV);
+         };
+         match p.present(drm_fd, owner, &req) {
+-            Ok((buffer_id, exported, viewer)) => {
++            Ok((buffer_id, exported, viewer, prev_held)) => {
+                 let flags = if exported { protocol::messages::PRESENT_RESP_EXPORTED } else { 0 }
+-                    | if viewer { protocol::messages::PRESENT_RESP_VIEWER } else { 0 };
++                    | if viewer { protocol::messages::PRESENT_RESP_VIEWER } else { 0 }
++                    | if prev_held { protocol::messages::PRESENT_RESP_PREV_HELD } else { 0 };
+                 let mut off = self.write_hdr(resp_buf, owner, 0);
+                 off += write_struct(&mut resp_buf[off..], &PresentResp { buffer_id, flags });
+                 off
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -18,7 +18,7 @@
+ //! those messages never waits on the backend's big lock (held across guest
+ //! ioctls). `Presenter` keeps the export cache and is driven from requests.
+ 
+-use std::collections::{HashMap, HashSet};
++use std::collections::{HashMap, HashSet, VecDeque};
+ use std::io;
+ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+ use std::path::Path;
+@@ -96,6 +96,23 @@
+     pub flags: u32,
+ }
+ 
++/// Events the guest has no room for yet: what frees a buffer goes first, and of
++/// those that only pace or time frames the newest says it all.
++pub fn coalesce(q: &mut VecDeque<GuestEvent>) {
++    let newest = |kind| q.iter().rposition(|e: &GuestEvent| e.kind == kind);
++    let keep = [newest(PRESENT_EVENT_FRAME_DONE), newest(PRESENT_EVENT_PRESENTED), newest(PRESENT_EVENT_OUTPUT)];
++    let (mut first, mut rest) = (VecDeque::new(), VecDeque::new());
++    for (i, e) in q.drain(..).enumerate() {
++        if e.kind == PRESENT_EVENT_RELEASE {
++            first.push_back(e);
++        } else if keep.contains(&Some(i)) {
++            rest.push_back(e);
++        }
++    }
++    first.append(&mut rest);
++    *q = first;
++}
++
+ /// The viewer socket and what the current viewer holds. Shared between the
+ /// request path (`Presenter`) and the event relay thread.
+ pub struct ViewerLink {
+@@ -437,9 +454,10 @@
+     }
+ 
+     /// Serve one Present. `drm_fd` is the owner's host render-node file.
+-    /// Returns the buffer id, whether this call exported it, and whether a
+-    /// viewer is connected (so the guest will get events for it).
+-    pub fn present(&mut self, drm_fd: RawFd, owner: u32, req: &PresentReq) -> io::Result<(u32, bool, bool)> {
++    /// Returns the buffer id, whether this call exported it, whether a viewer
++    /// was sent it (so the guest will get events for it), and whether the viewer
++    /// still holds the buffer presented before.
++    pub fn present(&mut self, drm_fd: RawFd, owner: u32, req: &PresentReq) -> io::Result<(u32, bool, bool, bool)> {
+         let t_recv = now_ns();
+         let n_planes = req.n_planes as usize;
+         if n_planes == 0 || n_planes > PRESENT_MAX_PLANES {
+@@ -490,14 +508,15 @@
+         if exported {
+             link.stats.exports += 1;
+         }
++        let prev_held = link.current.as_ref().is_some_and(|c| c.id != id && link.held.contains(&c.id));
+         link.current = Some(Current { id, fd: b.fd.clone(), desc, seq: req.seq });
+         if !link.connected() {
+             link.stats.no_viewer += 1;
+-            return Ok((id, exported, false));
++            return Ok((id, exported, false, prev_held));
+         }
+         // If it is not shown, no release will come: the guest owns it again.
+         let sent = link.show_current(t_recv);
+-        Ok((id, exported, sent))
++        Ok((id, exported, sent, prev_held))
+     }
+ 
+     /// The guest closed a host GEM handle: drop its export and tell the
+@@ -572,6 +591,20 @@
+     }
+ 
+     #[test]
++    fn a_waiting_queue_keeps_every_release_and_the_newest_of_the_rest() {
++        let ev = |kind, n| GuestEvent { kind, buffer_id: n, seq: 0, t_host_ns: 0, refresh_ns: 0, flags: 0 };
++        let mut q: VecDeque<_> = [
++            ev(PRESENT_EVENT_FRAME_DONE, 1), ev(PRESENT_EVENT_PRESENTED, 2), ev(PRESENT_EVENT_RELEASE, 3),
++            ev(PRESENT_EVENT_FRAME_DONE, 4), ev(PRESENT_EVENT_OUTPUT, 5), ev(PRESENT_EVENT_PRESENTED, 6),
++            ev(PRESENT_EVENT_RELEASE, 7),
++        ].into();
++        coalesce(&mut q);
++        assert_eq!(q.iter().map(|e| e.buffer_id).collect::<Vec<_>>(), [3, 7, 4, 5, 6]);
++        coalesce(&mut q);
++        assert_eq!(q.len(), 5);
++    }
++
++    #[test]
+     fn the_guest_hears_of_a_release_after_closing_the_buffer() {
+         let (path, mut p, req) = presenter("closed");
+         let v = viewer(&path);
+@@ -625,7 +658,7 @@
+         pump();
+         assert_eq!(received(&v), []);
+         // Presented to a connected viewer: once, not again.
+-        assert_eq!(p.present(-1, 1, &req).unwrap(), (5, false, true));
++        assert_eq!(p.present(-1, 1, &req).unwrap(), (5, false, true, false));
+         pump();
+         assert_eq!(received(&v), [(DLP_IMPORT, 5), (DLP_PRESENT, 5)]);
+         drop(v);
+@@ -641,6 +674,21 @@
+             assert!(pump().iter().any(|e| e.kind == PRESENT_EVENT_RELEASE && e.buffer_id == 5));
+         }
+ 
++        // The guest draws again: it hears that the new viewer took that frame.
++        let v = viewer(&path);
++        hello(&v);
++        pump();
++        let mut next = req;
++        next.host_handle = 8;
++        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"buf".as_ptr(), libc::MFD_CLOEXEC)) };
++        let desc = p.buffers[&(1, 7)].desc;
++        p.buffers.insert((1, 8), Exported { id: 6, fd: Arc::new(fd), desc });
++        assert_eq!(p.present(-1, 1, &next).unwrap(), (6, false, true, true));
++        assert_eq!(p.present(-1, 1, &req).unwrap(), (5, false, true, true));
++        p.forget(1, 8);
++        drop(v);
++        pump();
++
+         // Closed by the guest: gone.
+         p.forget(1, 7);
+         let v = viewer(&path);
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -214,7 +214,8 @@
+   struct nvgpu_msg_hdr hdr;
+   __le32 buffer_id; /* the backend's id for this host object */
+   __le32 flags;     /* bit 0: exported for the first time; bit 1: a viewer
+-                       is connected, so events will follow */
++                       was sent it, so events will follow; bit 2: the viewer
++                       still holds the buffer presented before */
+ } __packed;
+ 
+ /*
+@@ -5441,9 +5442,12 @@
+  * (the one drm_atomic_helper_commit always attaches, so the next commit waits
+  * for it) is held until the viewer has asked for a new frame (FRAME_DONE) and
+  * has let go of the previous framebuffer (RELEASE), so a compositor never
+- * renders into a buffer the host still reads. With no viewer connected, a
+- * timer at the mode's refresh completes flips. A watchdog completes a flip
+- * the host never answers, so a lost event costs one frame, not a hang.
++ * renders into a buffer the host still reads. These are two conditions, and a
++ * timer stands in for the first one only: at the mode's refresh with no viewer
++ * connected, or as a watchdog when the host asks for no frame (its screen is
++ * off, or the window hidden). The RELEASE is always waited for. If none comes
++ * for kms_release_ms, the viewer is taken for dead and the flip is forced, as
++ * the DRM core gives up on a commit after 10 s; `kms_stats` counts those.
+  *
+  * Flip events carry the host display's vblanks. A flip completes about two
+  * refreshes before its frame is on the panel, because waiting for that would
+@@ -5467,6 +5471,9 @@
+ module_param_named(kms_height, nvgpu_kms_height, int, 0444);
+ static int nvgpu_kms_watchdog_ms = 100;
+ module_param_named(kms_watchdog_ms, nvgpu_kms_watchdog_ms, int, 0644);
++static int nvgpu_kms_release_ms = 5000;
++module_param_named(kms_release_ms, nvgpu_kms_release_ms, int, 0644);
++MODULE_PARM_DESC(kms_release_ms, "desklab: force a flip when the host keeps the previous buffer this long (default 5000)");
+ static int nvgpu_kms_hz;
+ module_param_named(kms_hz, nvgpu_kms_hz, int, 0444);
+ MODULE_PARM_DESC(kms_hz, "desklab: preferred mode's refresh in Hz (default 0: the host output's)");
+@@ -5480,9 +5487,10 @@
+ module_param_named(kms_lag, nvgpu_kms_lag, int, 0644);
+ MODULE_PARM_DESC(kms_lag, "desklab: flip events name the host vblank this many refreshes before the latest (0-4, default 0)");
+ 
+-#define NVGPU_KMS_HELD 4
++#define NVGPU_KMS_HELD 6
+ 
+ struct nvgpu_kms_held {
++  bool used;
+   struct drm_framebuffer *fb; /* our reference, while the viewer may read it */
+   u32 id;                     /* the backend's buffer id */
+   bool released;              /* RELEASE came; put by put_work */
+@@ -5503,10 +5511,19 @@
+   bool viewer;           /* the last present said a viewer is connected */
+   u64 frame_done_count;  /* FRAME_DONE events seen */
+   u64 frame_done_mark;   /* ... before the pending flip's present */
++  bool paced;            /* the timer stood in for the pending flip's pace */
++  bool overdue;          /* that timer fired: next time it forces the flip */
++  bool stalled;          /* a flip was forced, and no RELEASE came since */
+   s64 wait_release_id;   /* previous frame's buffer id, -1 when none */
+   struct drm_framebuffer *last_fb; /* presented last; NULL after disable */
+-  u32 last_id;
++  s64 last_id;                     /* its buffer id, -1 before the first */
+   struct nvgpu_kms_held held[NVGPU_KMS_HELD];
++  /* RELEASEs for no held buffer while a present is under way: they can beat
++   * its reply, which is what says the buffer's id. */
++  bool presenting;
++  bool prev_released; /* last_id's came meanwhile; the reply may not know */
++  int n_early;
++  u32 early[8];
+   u64 seq;
+   u64 tick_ns;          /* no viewer: the refresh grid's last tick */
+   struct hrtimer timer; /* no viewer: the refresh tick; else the watchdog */
+@@ -5529,8 +5546,38 @@
+   u64 n_present_err, n_frame_done, n_release, n_presented, n_gone;
+   u64 n_cpu_mapped; /* flips of a buffer ever placed in the window (a copy path) */
+   u64 n_stamp_host, n_stamp_guest; /* flip events on the host's grid, or not */
++  u64 n_forced;  /* flips completed while the host held the previous buffer */
++  u64 n_dropped; /* flips not presented, for want of a free hold slot */
+ };
+ 
++/* desklab: the counters above that say whether buffers were reused safely, in
++ * /sys/module/virtio_gpu_nv/parameters/kms_stats (one device per guest). */
++static struct nvgpu_kms *nvgpu_kms_stats_dev;
++static DEFINE_MUTEX(nvgpu_kms_stats_lock);
++
++static int nvgpu_kms_stats_get(char *buf, const struct kernel_param *kp) {
++  struct nvgpu_kms *kms;
++  int n;
++
++  mutex_lock(&nvgpu_kms_stats_lock);
++  kms = nvgpu_kms_stats_dev;
++  n = !kms ? sysfs_emit(buf, "no device\n")
++           : sysfs_emit(buf,
++                        "flips %llu presents %llu host %llu timer %llu "
++                        "watchdog %llu forced %llu dropped %llu errors %llu\n",
++                        kms->n_flips, kms->n_presents, kms->n_host_done,
++                        kms->n_timer_done, kms->n_watchdog, kms->n_forced,
++                        kms->n_dropped, kms->n_present_err);
++  mutex_unlock(&nvgpu_kms_stats_lock);
++  return n;
++}
++
++static const struct kernel_param_ops nvgpu_kms_stats_ops = {
++    .get = nvgpu_kms_stats_get,
++};
++module_param_cb(kms_stats, &nvgpu_kms_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(kms_stats, "desklab: display counters (read-only)");
++
+ static struct nvgpu_kms *nvgpu_kms_from_crtc(struct drm_crtc *crtc) {
+   return container_of(crtc, struct nvgpu_kms, crtc);
+ }
+@@ -5538,12 +5585,13 @@
+ static void nvgpu_kms_log(struct nvgpu_kms *kms, const char *why) {
+   drm_info(kms->drm,
+            "desklab kms (%s): %llu flips, %llu presents, %llu same-fb; done by "
+-           "host %llu, timer %llu, watchdog %llu; present errors %llu; events "
++           "host %llu, timer %llu, watchdog %llu, forced %llu; dropped %llu; "
++           "present errors %llu; events "
+            "frame_done %llu release %llu presented %llu viewer_gone %llu; "
+            "cpu-mapped scanout %llu; stamps host %llu guest %llu\n",
+            why, kms->n_flips, kms->n_presents, kms->n_same_fb,
+-           kms->n_host_done, kms->n_timer_done, kms->n_watchdog,
+-           kms->n_present_err, kms->n_frame_done, kms->n_release,
++           kms->n_host_done, kms->n_timer_done, kms->n_watchdog, kms->n_forced,
++           kms->n_dropped, kms->n_present_err, kms->n_frame_done, kms->n_release,
+            kms->n_presented, kms->n_gone, kms->n_cpu_mapped,
+            kms->n_stamp_host, kms->n_stamp_guest);
+ }
+@@ -5645,41 +5693,43 @@
+   int i;
+ 
+   for (i = 0; i < NVGPU_KMS_HELD; i++)
+-    if (kms->held[i].fb && kms->held[i].id == id && !kms->held[i].released)
++    if (kms->held[i].used && kms->held[i].id == id && !kms->held[i].released)
+       return false;
+   return true;
+ }
+ 
+-/* Complete the pending flip if the host has let it go. kms->lock held. */
++/* Complete the pending flip if it is time for a new frame and the host has let
++ * the previous one go. kms->lock held. */
+ static void nvgpu_kms_try_complete_locked(struct nvgpu_kms *kms) {
+   struct drm_pending_vblank_event *e = kms->event;
+ 
+-  if (!e || !kms->viewer)
++  if (!e)
+     return;
+-  if (kms->frame_done_count <= kms->frame_done_mark)
++  if (!kms->paced &&
++      !(kms->viewer && kms->frame_done_count > kms->frame_done_mark))
+     return;
+   if (kms->wait_release_id >= 0 &&
+       !nvgpu_kms_released_locked(kms, (u32)kms->wait_release_id))
+     return;
+   kms->event = NULL;
+-  kms->n_host_done++;
++  if (!kms->paced)
++    kms->n_host_done++;
+   hrtimer_try_to_cancel(&kms->timer);
+   nvgpu_kms_send_locked(kms, e, true);
+ }
+ 
+-/* Drop our references on framebuffers the host has released. */
+-static void nvgpu_kms_put_work(struct work_struct *w) {
+-  struct nvgpu_kms *kms = container_of(w, struct nvgpu_kms, put_work);
++/* Drop our references on framebuffers the host has released. May sleep. */
++static void nvgpu_kms_put_released(struct nvgpu_kms *kms) {
+   struct drm_framebuffer *put[NVGPU_KMS_HELD];
+   unsigned long flags;
+   int i, n = 0;
+ 
+   spin_lock_irqsave(&kms->lock, flags);
+   for (i = 0; i < NVGPU_KMS_HELD; i++) {
+-    if (kms->held[i].fb && kms->held[i].released) {
+-      put[n++] = kms->held[i].fb;
+-      kms->held[i].fb = NULL;
+-      kms->held[i].released = false;
++    if (kms->held[i].used && kms->held[i].released) {
++      if (kms->held[i].fb)
++        put[n++] = kms->held[i].fb;
++      memset(&kms->held[i], 0, sizeof(kms->held[i]));
+     }
+   }
+   spin_unlock_irqrestore(&kms->lock, flags);
+@@ -5687,6 +5737,32 @@
+     drm_framebuffer_put(put[i]);
+ }
+ 
++static void nvgpu_kms_put_work(struct work_struct *w) {
++  nvgpu_kms_put_released(container_of(w, struct nvgpu_kms, put_work));
++}
++
++/* The viewer holds buffer `id`: keep `fb` (NULL if it is gone) until its
++ * RELEASE. Once per buffer. kms->lock held; needs a free slot. */
++static void nvgpu_kms_hold_locked(struct nvgpu_kms *kms, u32 id,
++                                  struct drm_framebuffer *fb) {
++  int i, slot = -1;
++
++  for (i = 0; i < kms->n_early; i++)
++    if (kms->early[i] == id)
++      return;
++  for (i = 0; i < NVGPU_KMS_HELD; i++) {
++    if (kms->held[i].used && kms->held[i].id == id && !kms->held[i].released)
++      return;
++    if (!kms->held[i].used)
++      slot = i;
++  }
++  if (WARN_ON_ONCE(slot < 0))
++    return;
++  if (fb)
++    drm_framebuffer_get(fb);
++  kms->held[slot] = (struct nvgpu_kms_held){.used = true, .fb = fb, .id = id};
++}
++
+ /* A present event from the host, routed here: the event queue's callback. */
+ static void nvgpu_kms_event(struct nvgpu_kms *kms,
+                             const struct nvgpu_present_event *m) {
+@@ -5698,8 +5774,10 @@
+ 
+   spin_lock_irqsave(&kms->lock, flags);
+   if (evflags & 0x1000 /* VIEWER_GONE */) {
++    /* Nothing asks for frames now; the RELEASEs come as events of their own. */
+     kms->n_gone++;
+     kms->viewer = false;
++    kms->paced = true;
+   }
+   switch (kind) {
+   case 1: /* FRAME_DONE */
+@@ -5711,11 +5789,17 @@
+     break;
+   case 2: /* RELEASE */
+     kms->n_release++;
++    kms->stalled = false;
+     for (i = 0; i < NVGPU_KMS_HELD; i++)
+-      if (kms->held[i].fb && kms->held[i].id == id && !kms->held[i].released) {
++      if (kms->held[i].used && kms->held[i].id == id &&
++          !kms->held[i].released) {
+         kms->held[i].released = true;
+         put = true;
+       }
++    if (kms->presenting && id == kms->last_id)
++      kms->prev_released = true;
++    if (!put && kms->presenting && kms->n_early < ARRAY_SIZE(kms->early))
++      kms->early[kms->n_early++] = id;
+     break;
+   case 3: /* PRESENTED */
+     kms->n_presented++;
+@@ -5727,15 +5811,6 @@
+     }
+     break;
+   }
+-  if (!kms->viewer && kms->event) {
+-    /* The viewer went away mid-flip: nothing more will come. */
+-    struct drm_pending_vblank_event *e = kms->event;
+-
+-    kms->event = NULL;
+-    kms->n_host_done++;
+-    hrtimer_try_to_cancel(&kms->timer);
+-    nvgpu_kms_send_locked(kms, e, true);
+-  }
+   nvgpu_kms_try_complete_locked(kms);
+   spin_unlock_irqrestore(&kms->lock, flags);
+   if (put)
+@@ -5744,21 +5819,34 @@
+ 
+ static enum hrtimer_restart nvgpu_kms_timer(struct hrtimer *t) {
+   struct nvgpu_kms *kms = container_of(t, struct nvgpu_kms, timer);
+-  struct drm_pending_vblank_event *e;
++  enum hrtimer_restart again = HRTIMER_NORESTART;
+   unsigned long flags;
+ 
+   spin_lock_irqsave(&kms->lock, flags);
+-  e = kms->event;
+-  kms->event = NULL;
+-  if (e) {
++  if (kms->event && !kms->overdue) {
++    kms->overdue = true;
+     if (kms->viewer)
+       kms->n_watchdog++;
+     else
+       kms->n_timer_done++;
++    kms->paced = true;
++    nvgpu_kms_try_complete_locked(kms);
++    if (kms->event) {
++      /* The host still holds the previous buffer. */
++      hrtimer_forward_now(t, ms_to_ktime(clamp(READ_ONCE(nvgpu_kms_release_ms), 100, 8000)));
++      again = HRTIMER_RESTART;
++    }
++  } else if (kms->event) {
++    dev_warn_ratelimited(kms->drm->dev,
++                         "desklab kms: the host never released buffer %lld; "
++                         "flip forced\n", kms->wait_release_id);
++    kms->n_forced++;
++    kms->stalled = true;
++    kms->wait_release_id = -1;
++    nvgpu_kms_try_complete_locked(kms);
+   }
+-  nvgpu_kms_send_locked(kms, e, true);
+   spin_unlock_irqrestore(&kms->lock, flags);
+-  return HRTIMER_NORESTART;
++  return again;
+ }
+ 
+ static u64 nvgpu_kms_refresh_ns(struct drm_crtc *crtc) {
+@@ -5776,11 +5864,11 @@
+   struct drm_pending_vblank_event *e = cs->event;
+   struct drm_framebuffer *fb = ps ? ps->fb : NULL;
+   struct nvgpu_gem_object *ng;
++  struct drm_framebuffer *prev_fb;
+   struct drm_nvgpu_present p = {};
+-  bool put = false, have_prev;
+   unsigned long flags;
+-  u32 prev_id;
+-  int i, ret, slot = -1;
++  int i, ret, n_free = 0;
++  s64 prev_id;
+ 
+   cs->event = NULL;
+   kms->n_flips++;
+@@ -5816,13 +5904,32 @@
+   /* Route events here before the present, and remember how many
+    * FRAME_DONEs came before it: the one we wait for can beat the reply. */
+   nvgpu_present_route(kms->dri->dev, NULL, kms);
++  nvgpu_kms_put_released(kms);
+   spin_lock_irqsave(&kms->lock, flags);
+   kms->frame_done_mark = kms->frame_done_count;
++  kms->paced = kms->overdue = false;
++  for (i = 0; i < NVGPU_KMS_HELD; i++)
++    n_free += !kms->held[i].used;
++  if (n_free < 2) {
++    /* Only after forced flips: show nothing new until the host lets go. */
++    kms->n_dropped++;
++    kms->last_fb = NULL; /* so that showing it again is a present */
++    kms->event = e;
++    kms->wait_release_id = -1;
++    hrtimer_start(&kms->timer, ms_to_ktime(nvgpu_kms_watchdog_ms),
++                  HRTIMER_MODE_REL);
++    spin_unlock_irqrestore(&kms->lock, flags);
++    return;
++  }
++  kms->presenting = true;
++  kms->prev_released = false;
++  kms->n_early = 0;
+   spin_unlock_irqrestore(&kms->lock, flags);
+ 
+   ret = nvgpu_present_send(kms->dri->dev, ng->owner_handle, ng->host_handle,
+                            &p);
+   if (ret) {
++    WRITE_ONCE(kms->presenting, false);
+     kms->n_present_err++;
+     dev_warn_ratelimited(kms->drm->dev, "desklab kms: present failed: %d\n", ret);
+     nvgpu_kms_send(kms, e);
+@@ -5831,48 +5938,30 @@
+   kms->n_presents++;
+ 
+   spin_lock_irqsave(&kms->lock, flags);
+-  have_prev = kms->last_fb != NULL;
++  prev_fb = kms->last_fb;
+   prev_id = kms->last_id;
+   kms->last_fb = fb;
+   kms->last_id = p.buffer_id;
+-  kms->viewer = !!(p.out_flags & 0x2 /* a viewer is connected */);
++  kms->viewer = !!(p.out_flags & 0x2 /* a viewer was sent it */);
+ 
+-  /* Hold the framebuffer while the viewer may read it (once per buffer). */
+-  for (i = 0; i < NVGPU_KMS_HELD; i++)
+-    if (kms->held[i].fb && kms->held[i].id == p.buffer_id &&
+-        !kms->held[i].released)
+-      slot = -2;
+-  for (i = 0; slot == -1 && i < NVGPU_KMS_HELD; i++)
+-    if (!kms->held[i].fb)
+-      slot = i;
+-  if (slot == -1) {
+-    /* All four still held: the host lost a RELEASE. Take the oldest back. */
+-    dev_warn_ratelimited(kms->drm->dev, "desklab kms: no free hold slot\n");
+-    for (i = 0; i < NVGPU_KMS_HELD; i++)
+-      kms->held[i].released = true;
+-    put = true;
+-  } else if (slot >= 0) {
+-    drm_framebuffer_get(fb);
+-    kms->held[slot].fb = fb;
+-    kms->held[slot].id = p.buffer_id;
+-    kms->held[slot].released = false;
+-  }
++  /* Hold the framebuffers the viewer may read. The previous one has a slot
++   * already, unless a viewer that connected since was given it. */
++  if (prev_id >= 0 && prev_id != p.buffer_id && (p.out_flags & 0x4) &&
++      !kms->prev_released)
++    nvgpu_kms_hold_locked(kms, prev_id, prev_fb);
++  if (kms->viewer)
++    nvgpu_kms_hold_locked(kms, p.buffer_id, fb);
++  kms->presenting = false;
+ 
+-  if (kms->viewer) {
++  kms->wait_release_id =
++      prev_id != p.buffer_id && !kms->stalled ? prev_id : -1;
++  if (e) {
+     kms->event = e;
+-    kms->wait_release_id = have_prev && prev_id != p.buffer_id ? prev_id : -1;
+-    hrtimer_start(&kms->timer, ms_to_ktime(nvgpu_kms_watchdog_ms),
+-                  HRTIMER_MODE_REL);
+-    nvgpu_kms_try_complete_locked(kms);
+-  } else {
+-    /* Nobody reads the buffers: give back all but this one, and complete
+-     * the flip one refresh from now. */
+-    for (i = 0; i < NVGPU_KMS_HELD; i++)
+-      if (kms->held[i].fb && kms->held[i].fb != fb) {
+-        kms->held[i].released = true;
+-        put = true;
+-      }
+-    if (e) {
++    if (kms->viewer) {
++      hrtimer_start(&kms->timer, ms_to_ktime(nvgpu_kms_watchdog_ms),
++                    HRTIMER_MODE_REL);
++      nvgpu_kms_try_complete_locked(kms);
++    } else {
+       /* On a fixed refresh grid, so render time does not stretch it. */
+       u64 now = ktime_get_ns(), per = nvgpu_kms_refresh_ns(crtc);
+ 
+@@ -5881,13 +5970,10 @@
+       do
+         kms->tick_ns += per;
+       while (kms->tick_ns <= now);
+-      kms->event = e;
+       hrtimer_start(&kms->timer, ns_to_ktime(kms->tick_ns), HRTIMER_MODE_ABS);
+     }
+   }
+   spin_unlock_irqrestore(&kms->lock, flags);
+-  if (put)
+-    schedule_work(&kms->put_work);
+ }
+ 
+ static void nvgpu_kms_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -6049,7 +6135,7 @@
+     return -ENOMEM;
+   kms->dri = dri;
+   kms->drm = drm;
+-  kms->wait_release_id = -1;
++  kms->wait_release_id = kms->last_id = -1;
+   spin_lock_init(&kms->lock);
+   hrtimer_setup(&kms->timer, nvgpu_kms_timer, CLOCK_MONOTONIC,
+                 HRTIMER_MODE_REL);
+@@ -6111,6 +6197,9 @@
+ 
+   drm_mode_config_reset(drm);
+   dri->kms = kms;
++  mutex_lock(&nvgpu_kms_stats_lock);
++  nvgpu_kms_stats_dev = kms;
++  mutex_unlock(&nvgpu_kms_stats_lock);
+   drm_info(drm, "desklab kms: virtual output, preferred %dx%d, modifiers "
+                 "0x%016llx..0x%016llx\n",
+            nvgpu_kms_width, nvgpu_kms_height, kms->modifiers[5],
+@@ -6127,6 +6216,9 @@
+ 
+   if (!kms)
+     return;
++  mutex_lock(&nvgpu_kms_stats_lock);
++  nvgpu_kms_stats_dev = NULL;
++  mutex_unlock(&nvgpu_kms_stats_lock);
+   spin_lock_irqsave(&dev->present_lock, flags);
+   if (dev->present_kms == kms)
+     dev->present_kms = NULL;
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -363,6 +363,9 @@
+ 
+ pub const PRESENT_RESP_EXPORTED: u32 = 1 << 0;
+ pub const PRESENT_RESP_VIEWER: u32 = 1 << 1;
++/// The viewer still holds the buffer presented before this one: its RELEASE is
++/// yet to come. The guest can't know when a new viewer was given that frame.
++pub const PRESENT_RESP_PREV_HELD: u32 = 1 << 2;
+ 
+ /// `PresentEventMsg::kind`.
+ pub const PRESENT_EVENT_FRAME_DONE: u32 = 1;

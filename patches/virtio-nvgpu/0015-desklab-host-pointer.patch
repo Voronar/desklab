@@ -1,0 +1,470 @@
+desklab 0.1: the host draws the guest's pointer
+
+A cursor plane (ARGB8888, linear, up to 128x128) and dumb buffers for its image. The
+plane's image and position go to the backend (MsgType::Cursor) and on to the viewer
+(DLP_CURSOR), which gives the image to the host's compositor. The pointer then moves
+with the host's own and needs no frame. kms_cursor=0 turns the plane off.
+Applies after 0001-0014.
+
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -466,6 +466,29 @@
+         }
+     }
+ 
++    /// desklab: the guest's pointer, for the viewer.
++    fn handle_cursor(&mut self, payload: &[u8], resp_buf: &mut [u8]) -> usize {
++        use protocol::messages::{CursorReq, CURSOR_IMAGE, CURSOR_MAX};
++        if payload.len() < size_of::<CursorReq>() {
++            return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::EINVAL);
++        }
++        let req = read_struct::<CursorReq>(payload, 0);
++        let mut pixels = &payload[size_of::<CursorReq>()..];
++        if req.flags & CURSOR_IMAGE != 0 {
++            let n = req.width as usize * req.height as usize * 4;
++            if req.width == 0 || req.height == 0 || req.width > CURSOR_MAX || req.height > CURSOR_MAX || pixels.len() < n {
++                return self.write_error_resp(resp_buf, Status::InvalidMsgType, 0, libc::EINVAL);
++            }
++            pixels = &pixels[..n];
++        } else {
++            pixels = &[];
++        }
++        if let Some(link) = self.present_link() {
++            link.lock().unwrap().set_cursor(&req, pixels);
++        }
++        self.write_hdr(resp_buf, 0, 0)
++    }
++
+     /// desklab (Exp 4): make or wait on a host fence for the guest.
+     fn handle_fence(&mut self, payload: &[u8], resp_buf: &mut [u8]) -> usize {
+         if payload.len() < size_of::<FenceReq>() {
+@@ -961,6 +984,7 @@
+                 MsgType::PresentEvent => "present_event",
+                 MsgType::Fence => "fence",
+                 MsgType::FenceSignal => "fence_signal",
++                MsgType::Cursor => "cursor",
+             })
+             .or_insert(0) += 1;
+         // The handle travels in the header, not the payload -- every message
+@@ -984,6 +1008,7 @@
+             MsgType::GetSysFiles => self.handle_get_files(FileTree::Sys, resp_buf),
+             MsgType::Present => self.handle_present(payload, resp_buf),
+             MsgType::Fence => self.handle_fence(payload, resp_buf),
++            MsgType::Cursor => self.handle_cursor(payload, resp_buf),
+             // Host to guest only. A guest that sends one is confused about the
+             // direction of the queue, and saying so beats serving it.
+             MsgType::EventReady | MsgType::PresentEvent | MsgType::FenceSignal => {
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -24,6 +24,7 @@
+ use std::path::Path;
+ use std::sync::{Arc, Mutex};
+ 
++use protocol::messages::{CursorReq, CURSOR_IMAGE, CURSOR_VISIBLE};
+ use protocol::messages::{
+     PresentPlane, PresentReq, PRESENT_EVENT_FRAME_DONE, PRESENT_EVENT_OUTPUT, PRESENT_EVENT_PRESENTED, PRESENT_EVENT_RELEASE,
+     PRESENT_EVENT_VIEWER_GONE, PRESENT_MAX_PLANES,
+@@ -38,6 +39,7 @@
+ const DLP_IMPORT: u32 = 0x81;
+ const DLP_PRESENT: u32 = 0x82;
+ const DLP_DESTROY: u32 = 0x83;
++const DLP_CURSOR: u32 = 0x84;
+ 
+ /// `struct drm_prime_handle`, and `_IOWR('d', 0x2d, ...)`.
+ #[repr(C)]
+@@ -133,6 +135,11 @@
+     /// The viewer's output refresh, for a guest that starts after it was said.
+     output_ns: Option<u32>,
+     guest_started: bool,
++    /// The guest's pointer, and its last image: width, height, pixels.
++    cursor: Option<CursorReq>,
++    cursor_image: Option<(u32, u32, Vec<u8>)>,
++    cursor_unsent: bool, // the viewer doesn't have that image yet
++    cursor_late: bool,   // the viewer could not take the last message
+     pub stats: PresentStats,
+ }
+ 
+@@ -227,10 +234,48 @@
+                               refresh_ns: 0, flags: PRESENT_EVENT_VIEWER_GONE });
+     }
+ 
++    /// The guest's pointer moved or changed: what a later viewer needs is kept.
++    pub fn set_cursor(&mut self, req: &CursorReq, pixels: &[u8]) {
++        if req.flags & CURSOR_IMAGE != 0 {
++            self.cursor_image = Some((req.width, req.height, pixels.to_vec()));
++            self.cursor_unsent = true;
++        }
++        self.cursor = Some(*req);
++        self.send_cursor();
++    }
++
++    fn send_cursor(&mut self) {
++        let Some(c) = self.cursor else { return };
++        if self.viewer.is_none() {
++            self.cursor_unsent = true;
++            return;
++        }
++        let mut v = msg(DLP_CURSOR);
++        let image = self.cursor_image.as_ref().filter(|_| self.cursor_unsent);
++        let (w, h) = image.map_or((0, 0), |i| (i.0, i.1));
++        for x in [c.flags & CURSOR_VISIBLE | if image.is_some() { CURSOR_IMAGE } else { 0 }, w, h,
++                  c.x as u32, c.y as u32, c.screen_width, c.screen_height, 0] {
++            put32(&mut v, x);
++        }
++        if let Some(i) = image {
++            v.extend_from_slice(&i.2);
++        }
++        // Not taken (its queue is full): `pump` sends it again.
++        self.cursor_late = !self.send(&finish(v), &[]);
++        if !self.cursor_late {
++            self.cursor_unsent = false;
++        }
++    }
++
+     /// The guest's driver has (re)started. The viewer describes its output only
+     /// when it connects, so the next `pump` tells this guest again.
+     pub fn guest_started(&mut self) {
+         self.guest_started = true;
++        // Its pointer is gone too, until it says otherwise.
++        if let Some(c) = self.cursor.as_mut() {
++            c.flags = 0;
++            self.send_cursor();
++        }
+     }
+ 
+     fn output_event(&self) -> Option<GuestEvent> {
+@@ -246,6 +291,9 @@
+             out.extend(self.output_event());
+         }
+         self.accept();
++        if self.cursor_late {
++            self.send_cursor();
++        }
+         let Some(v) = self.viewer.as_ref().map(|v| v.as_raw_fd()) else { return out };
+         let mut buf = [0u8; 8192];
+         loop {
+@@ -271,6 +319,8 @@
+                     if !self.shown {
+                         self.show_current(now_ns());
+                     }
++                    self.cursor_unsent = true;
++                    self.send_cursor();
+                 }
+                 DLP_FRAME_DONE if b.len() >= 16 => {
+                     self.stats.frame_done += 1;
+@@ -439,6 +489,10 @@
+             shown: false,
+             output_ns: None,
+             guest_started: false,
++            cursor: None,
++            cursor_image: None,
++            cursor_unsent: false,
++            cursor_late: false,
+             stats: PresentStats::default(),
+         };
+         Ok(Self { link: Arc::new(Mutex::new(link)), buffers: HashMap::new(), next_id: 0 })
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -60,6 +60,7 @@
+ #include <drm/drm_gem.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_gem_shmem_helper.h>
+ #include <drm/drm_ioctl.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_modes.h>
+@@ -109,6 +110,7 @@
+ #define NVGPU_MSG_PRESENT 9
+ /* desklab: host -> guest on the event queue, what the viewer said (Exp 2 Step 2). */
+ #define NVGPU_MSG_PRESENT_EVENT 10
++#define NVGPU_MSG_CURSOR 13 /* desklab: 11 and 12 are the fences' */
+ /* desklab (Exp 4 fences): guest -> host, make or wait on a host
+  * semaphore-surface fence; host -> guest on the event queue, which made fences
+  * signalled. */
+@@ -192,6 +194,20 @@
+  */
+ #define NVGPU_PRESENT_MAX_PLANES 4
+ 
++/* desklab: the pointer plane's state; the image's pixels follow, if any. */
++struct nvgpu_cursor_req {
++  struct nvgpu_msg_hdr hdr;
++  __le32 flags; /* 1: visible, 2: an image follows */
++  __le32 width;
++  __le32 height;
++  __le32 x; /* signed */
++  __le32 y;
++  __le32 screen_width;
++  __le32 screen_height;
++  __le32 reserved;
++  __le32 pixels[];
++};
++
+ struct nvgpu_present_req {
+   struct nvgpu_msg_hdr hdr; /* handle: the owner's backend handle */
+   __le32 host_handle;       /* GEM handle in the owner's host drm_file */
+@@ -4222,8 +4238,11 @@
+                                                      struct dma_buf *dma_buf) {
+   struct drm_gem_object *obj;
+ 
++  /* desklab: the core takes back this node's dumb buffers (KWin passes its
++   * pointer image through a dma-buf), and refuses what is foreign: there is no
++   * gem_prime_import_sg_table. */
+   if (dma_buf->ops != &nvgpu_dmabuf_ops)
+-    return ERR_PTR(-EINVAL);
++    return drm_gem_prime_import(dev, dma_buf);
+ 
+   obj = dma_buf->priv;
+   if (!obj || obj->dev != dev)
+@@ -5459,8 +5478,7 @@
+  * The connector offers a mode at the host output's refresh (OUTPUT event) and
+  * prefers it; a change is a hotplug event.
+  *
+- * Not here (spike): vblank interrupts (WAIT_VBLANK), cursor plane, dumb
+- * buffers, gamma, and in-fences beyond what drm_atomic_helper_commit already
++ * Not here (spike): vblank interrupts (WAIT_VBLANK), gamma, and in-fences beyond what drm_atomic_helper_commit already
+  * does (it waits for IN_FENCE_FD before the commit tail runs).
+  */
+ static int nvgpu_kms_enable = 1;
+@@ -5510,6 +5528,13 @@
+   struct nvgpu_dri_dev *dri;
+   struct drm_device *drm;
+   struct drm_plane primary;
++  struct drm_plane cursor;
++  /* What the host was last told of the pointer; commits are serialised. */
++  struct nvgpu_cursor_req *cur_req; /* room for the largest image */
++  u32 *cur_image;                   /* the last one sent */
++  u32 cur_w, cur_h;
++  s32 cur_x, cur_y;
++  bool cur_visible;
+   struct drm_crtc crtc;
+   struct drm_encoder encoder;
+   struct drm_connector connector;
+@@ -6037,6 +6062,116 @@
+                                              DRM_PLANE_NO_SCALING, false, true);
+ }
+ 
++/* ── the pointer ──
++ *
++ * The host's compositor draws it, so it moves with the host's own pointer and
++ * needs no frame. The plane only says what it looks like. Its position goes
++ * along because no compositor here says where in the image the pointer's tip
++ * is; the viewer knows where it sent the pointer and works it out.
++ *
++ * The image is a linear buffer the CPU writes: a dumb buffer in guest memory,
++ * or one of our proxies. DRIVER_CURSOR_HOTSPOT stays unset, as it hides the
++ * plane from every compositor that doesn't ask for hotspots (Mutter).
++ */
++#define NVGPU_KMS_CURSOR_MAX 128
++
++static int nvgpu_kms_cursor_atomic_check(struct drm_plane *plane,
++                                         struct drm_atomic_commit *state) {
++  struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++  struct drm_crtc_state *cs;
++
++  if (!ps->fb || !ps->crtc)
++    return 0;
++  if (ps->fb->width > NVGPU_KMS_CURSOR_MAX || ps->fb->height > NVGPU_KMS_CURSOR_MAX)
++    return -EINVAL;
++  cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
++  return drm_atomic_helper_check_plane_state(ps, cs, DRM_PLANE_NO_SCALING,
++                                             DRM_PLANE_NO_SCALING, true, true);
++}
++
++static void nvgpu_kms_cursor_atomic_update(struct drm_plane *plane,
++                                           struct drm_atomic_commit *state) {
++  struct nvgpu_kms *kms = container_of(plane, struct nvgpu_kms, cursor);
++  struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
++  struct drm_framebuffer *fb = ps->fb;
++  struct nvgpu_cursor_req *req = kms->cur_req;
++  bool visible = fb && ps->crtc && ps->visible, image = false;
++  u32 w = 0, h = 0, x, y, n = 0;
++  struct nvgpu_msg_hdr resp;
++
++  if (visible) {
++    struct iosys_map *map = &to_drm_shadow_plane_state(ps)->data[0];
++    u32 *px = (u32 *)req->pixels;
++
++    /* Without the empty right and bottom: images are mostly smaller. */
++    for (y = 0; y < fb->height; y++) {
++      iosys_map_memcpy_from(px + y * fb->width, map, y * fb->pitches[0],
++                            fb->width * 4);
++      for (x = 0; x < fb->width; x++) {
++        if (px[y * fb->width + x]) {
++          w = max(w, x + 1);
++          h = y + 1;
++        }
++      }
++    }
++    for (y = 1; y < h; y++)
++      memmove(px + y * w, px + y * fb->width, w * 4);
++    n = w * h * 4;
++    visible = n != 0;
++    image = visible && (w != kms->cur_w || h != kms->cur_h ||
++                        memcmp(px, kms->cur_image, n));
++  }
++  if (!image && visible == kms->cur_visible &&
++      (!visible || (ps->crtc_x == kms->cur_x && ps->crtc_y == kms->cur_y)))
++    return;
++  if (image) {
++    memcpy(kms->cur_image, req->pixels, n);
++    kms->cur_w = w;
++    kms->cur_h = h;
++  }
++  kms->cur_visible = visible;
++  kms->cur_x = ps->crtc_x;
++  kms->cur_y = ps->crtc_y;
++
++  memset(req, 0, sizeof(*req));
++  req->hdr.msg_type = cpu_to_le32(NVGPU_MSG_CURSOR);
++  req->flags = cpu_to_le32((visible ? 1 : 0) | (image ? 2 : 0));
++  req->width = cpu_to_le32(image ? w : 0);
++  req->height = cpu_to_le32(image ? h : 0);
++  req->x = cpu_to_le32(ps->crtc_x);
++  req->y = cpu_to_le32(ps->crtc_y);
++  if (kms->crtc.state) {
++    req->screen_width = cpu_to_le32(kms->crtc.state->mode.hdisplay);
++    req->screen_height = cpu_to_le32(kms->crtc.state->mode.vdisplay);
++  }
++  if (nvgpu_send_recv(kms->dri->dev, req, sizeof(*req) + (image ? n : 0),
++                      &resp, sizeof(resp)) < 0) {
++    kms->cur_w = 0; /* so that the next update sends all of it */
++    dev_warn_ratelimited(kms->drm->dev, "desklab kms: pointer update failed\n");
++  }
++}
++
++static const struct drm_plane_helper_funcs nvgpu_kms_cursor_helper_funcs = {
++    DRM_GEM_SHADOW_PLANE_HELPER_FUNCS,
++    .atomic_check = nvgpu_kms_cursor_atomic_check,
++    .atomic_update = nvgpu_kms_cursor_atomic_update,
++};
++
++static const struct drm_plane_funcs nvgpu_kms_cursor_funcs = {
++    .update_plane = drm_atomic_helper_update_plane,
++    .disable_plane = drm_atomic_helper_disable_plane,
++    .destroy = drm_plane_cleanup,
++    DRM_GEM_SHADOW_PLANE_FUNCS,
++};
++
++static const u32 nvgpu_kms_cursor_formats[] = {DRM_FORMAT_ARGB8888};
++static const u64 nvgpu_kms_cursor_modifiers[] = {DRM_FORMAT_MOD_LINEAR,
++                                                 DRM_FORMAT_MOD_INVALID};
++
++static int nvgpu_kms_cursor = 1;
++module_param_named(kms_cursor, nvgpu_kms_cursor, int, 0444);
++MODULE_PARM_DESC(kms_cursor, "desklab: let the host draw the pointer (default 1)");
++
+ /* commit_planes() calls this unconditionally; the present is in the CRTC's
+  * atomic_flush, where the flip event is. */
+ static void nvgpu_kms_plane_atomic_update(struct drm_plane *plane,
+@@ -6210,7 +6345,27 @@
+     return ret;
+   drm_plane_helper_add(&kms->primary, &nvgpu_kms_plane_helper_funcs);
+ 
+-  ret = drm_crtc_init_with_planes(drm, &kms->crtc, &kms->primary, NULL,
++  if (nvgpu_kms_cursor) {
++    u32 n = NVGPU_KMS_CURSOR_MAX * NVGPU_KMS_CURSOR_MAX * sizeof(u32);
++
++    kms->cur_req = drmm_kzalloc(drm, sizeof(*kms->cur_req) + n, GFP_KERNEL);
++    kms->cur_image = drmm_kzalloc(drm, n, GFP_KERNEL);
++    if (!kms->cur_req || !kms->cur_image)
++      return -ENOMEM;
++    drm->mode_config.cursor_width = NVGPU_KMS_CURSOR_MAX;
++    drm->mode_config.cursor_height = NVGPU_KMS_CURSOR_MAX;
++    ret = drm_universal_plane_init(drm, &kms->cursor, 0, &nvgpu_kms_cursor_funcs,
++                                   nvgpu_kms_cursor_formats,
++                                   ARRAY_SIZE(nvgpu_kms_cursor_formats),
++                                   nvgpu_kms_cursor_modifiers,
++                                   DRM_PLANE_TYPE_CURSOR, NULL);
++    if (ret)
++      return ret;
++    drm_plane_helper_add(&kms->cursor, &nvgpu_kms_cursor_helper_funcs);
++  }
++
++  ret = drm_crtc_init_with_planes(drm, &kms->crtc, &kms->primary,
++                                  nvgpu_kms_cursor ? &kms->cursor : NULL,
+                                   &nvgpu_kms_crtc_funcs, NULL);
+   if (ret)
+     return ret;
+@@ -6377,6 +6532,8 @@
+ /* desklab (Exp 4): the same driver with a display output on the card node. */
+ static struct drm_driver nvgpu_drm_driver_kms = {
+     .driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_MODESET | DRIVER_ATOMIC,
++    /* For pointer images; the primary plane takes only the host's buffers. */
++    .dumb_create = drm_gem_shmem_dumb_create,
+     /* Without this, a buffer this node exported cannot be imported back. */
+     .gem_prime_import = nvgpu_gem_prime_import,
+     .open = nvgpu_drm_open,
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -84,6 +84,10 @@
+     /// Host → guest, on the event queue (desklab, Exp 4 fences): host fences
+     /// made by `Fence` CREATE have signalled. A `FenceSignalMsg`.
+     FenceSignal = 12,
++    /// Guest → host (desklab): the guest's pointer, for the viewer to hand to the
++    /// host's compositor. A `CursorReq`, then the pixels if it has a new image; the
++    /// reply is a bare header.
++    Cursor = 13,
+ }
+ 
+ impl MsgType {
+@@ -102,6 +106,7 @@
+             10 => Self::PresentEvent,
+             11 => Self::Fence,
+             12 => Self::FenceSignal,
++            13 => Self::Cursor,
+             _ => return None,
+         })
+     }
+@@ -367,6 +372,28 @@
+ /// yet to come. The guest can't know when a new viewer was given that frame.
+ pub const PRESENT_RESP_PREV_HELD: u32 = 1 << 2;
+ 
++/// Request payload for `MsgType::Cursor`, following a `MsgHeader`. Mirrors
++/// `struct nvgpu_cursor_req` in the driver. With CURSOR_IMAGE, `width * height`
++/// premultiplied ARGB8888 pixels follow, without padding.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CursorReq {
++    pub flags: u32,
++    pub width: u32,
++    pub height: u32,
++    /// Where the image's top left corner is on the guest's screen.
++    pub x: i32,
++    pub y: i32,
++    pub screen_width: u32,
++    pub screen_height: u32,
++    pub reserved: u32,
++}
++
++pub const CURSOR_VISIBLE: u32 = 1 << 0;
++pub const CURSOR_IMAGE: u32 = 1 << 1;
++/// The largest image, on each side.
++pub const CURSOR_MAX: u32 = 128;
++
+ /// `PresentEventMsg::kind`.
+ pub const PRESENT_EVENT_FRAME_DONE: u32 = 1;
+ pub const PRESENT_EVENT_RELEASE: u32 = 2;
+@@ -496,6 +523,7 @@
+     assert!(size_of::<FileEntry>() == 8);
+     assert!(size_of::<PresentReq>() == 88);
+     assert!(size_of::<PresentResp>() == 8);
++    assert!(size_of::<CursorReq>() == 32);
+     assert!(size_of::<PresentEventMsg>() == 48);
+     assert!(size_of::<FenceReq>() == 32);
+     assert!(size_of::<FenceResp>() == 8);
+@@ -558,6 +586,7 @@
+             MsgType::GetSysFiles,
+             MsgType::EventReady,
+             MsgType::Present,
++            MsgType::Cursor,
+             MsgType::PresentEvent,
+             MsgType::Fence,
+             MsgType::FenceSignal,
+@@ -565,6 +594,6 @@
+             assert_eq!(MsgType::from_u32(t as u32), Some(t));
+         }
+         assert_eq!(MsgType::from_u32(0), None);
+-        assert_eq!(MsgType::from_u32(13), None);
++        assert_eq!(MsgType::from_u32(14), None);
+     }
+ }
