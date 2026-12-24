@@ -14,4 +14,6 @@ It downloads QEMU and virtio-nvgpu at the revisions in `patches/sources`, applie
 2. Put the change in a patch: a new one, or an updated last one.
 3. `scripts/sources.sh check` must pass. It names every file that isn't covered by the patches.
 
+A new NVIDIA driver version: [driver versions](driver-versions.md).
+
 Host packages and drivers: [setup](setup.md), or `scripts/check-host.sh`.

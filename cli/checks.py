@@ -25,6 +25,7 @@ import time
 import tomllib
 import zlib
 
+import tools
 import vm
 from vm import BUILD, ROOT, SESSION, Error, Guest
 
@@ -57,9 +58,9 @@ def q_sources():
     return p.stdout.strip().replace("\n", "; ")
 
 
-def _cargo(cwd, *args, extra=()):
+def _cargo(cwd, *args, extra=(), release=True):
     env = {"CARGO_HOME": os.environ.get("CARGO_HOME", os.path.expanduser("~/.cache/cargo-desklab"))}
-    cmd = ("cargo", "test", "--locked", "--release", "--no-fail-fast", *args)
+    cmd = ("cargo", "test", "--locked", *["--release"] * release, "--no-fail-fast", *args)
     p = sh(*cmd, *extra, cwd=cwd, env=env, timeout=600)
     if extra:
         return None
@@ -78,6 +79,16 @@ def q_backend(extra=()):
 
 def q_viewer(extra=()):
     return _cargo(ROOT / "viewer", "--target-dir", BUILD / "target-viewer", extra=extra)
+
+
+def q_service(extra=()):
+    """The service with stand-ins for QEMU, the backend and the viewer."""
+    return _cargo(ROOT / "service", "--workspace", "--target-dir", BUILD / "target-service", extra=extra)
+
+
+def q_manager(extra=()):
+    """Clicks in its window, without a screen. Not optimised: GPUI takes minutes to build."""
+    return _cargo(ROOT / "manager", "--target-dir", BUILD / "target-manager", extra=extra, release=False)
 
 
 def q_formats():
@@ -109,6 +120,7 @@ def q_cli():
 
 
 QUICK = {"sources": q_sources, "backend-units": q_backend, "viewer-units": q_viewer,
+         "service-units": q_service, "manager-units": q_manager,
          "message-formats": q_formats, "cli-units": q_cli}
 
 
@@ -149,10 +161,50 @@ def g_desktop(g):
 
 def g_driver(g):
     want = open("/sys/module/nvidia/version").read().strip()
-    got = g.ssh("cat /etc/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1").stdout.strip()
+    got = g.ssh("cat /var/lib/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1").stdout.strip()
     need(got == want, f"the guest has NVIDIA {got or 'nothing'}, the host {want}")
     g.ssh("test -c /dev/nvidia0 && test -c /dev/dri/renderD128 && grep -q ^virtio_gpu_nv /proc/modules")
-    return f"NVIDIA {got}, kernel {g.ssh('uname -r').stdout.strip()}"
+    need(module_of(g) == tools.module_id(), f"its module is from source {module_of(g) or 'unknown'}, ours is {tools.module_id()}")
+    return f"NVIDIA {got}, kernel {g.ssh('uname -r').stdout.strip()}, module {module_of(g)}"
+
+
+def module_of(g):
+    """Which source the guest's module was built from."""
+    return g.ssh("cat /opt/desklab/module-id /etc/desklab/module-id 2>/dev/null | head -1").stdout.strip()
+
+
+def update_module(name):
+    """Bring a real guest's module up to date, so that throwaway copies start with it."""
+    g, want = Guest(name), tools.module_id()
+    g.up(viewer=False)
+    try:
+        if not g.conf["nixos"]:
+            need(module_of(g), f"{name} has no guest tools from the disk: desklab up --safe {name}, then run its installer")
+            # Its boot service has started the build already.
+            t0 = time.monotonic()
+            while module_of(g) != want:
+                need(time.monotonic() - t0 < 240, "the module was not built in 240 s: "
+                     + g.ssh("sudo journalctl -b -u desklab-module -o cat --no-pager | tail -5", check=False).stdout)
+                time.sleep(2)
+        else:
+            conf = g.ssh("cat /etc/desklab/configuration", check=False).stdout.strip()
+            need(conf, f"{name} doesn't say which desktop it has: desklab switch {name} <desktop> once")
+            p = sh(ROOT / "scripts/nixos-deploy.sh", conf, "boot", env={"VM": name}, timeout=900)
+            need(p.returncode == 0, f"could not rebuild {name}: {(p.stderr or p.stdout).strip()[-400:]}")
+    finally:
+        g.down()
+    print(f"        {name}: updated to module {want}", flush=True)
+
+
+def start(g, safe=False):
+    """Start a throwaway copy with the current module. A copy with an older one would build the
+    new one behind the test's back and lose it again."""
+    took = g.up(safe=safe)
+    if not safe and module_of(g) != tools.module_id():
+        g.down(force=True)
+        update_module(g.name)
+        took = g.up()
+    return f"{'QEMU' if safe else 'SSH'} answers after {took:.0f} s"
 
 
 def g_mode(g):
@@ -725,7 +777,7 @@ def run_quick(out):
     t0 = time.monotonic()
     print("quick")
     # Compile before any test runs, as some measure time. Errors show up again in the checks.
-    for build in (q_backend, q_viewer):
+    for build in (q_backend, q_viewer, q_service, q_manager):
         with contextlib.suppress(OSError):
             build(extra=("--no-run",))
     with cf.ThreadPoolExecutor() as pool:
@@ -747,7 +799,7 @@ def run_guest(out, tier, name):
         show(rows[-1])
         return rows[-1]["status"] not in ("fail", "known")
     try:
-        if step("start", lambda: f"{'QEMU' if tier == 'safe' else 'SSH'} answers after {g.up(safe=tier == 'safe'):.0f} s"):
+        if step("start", lambda: start(g, tier == "safe")):
             alive = True
             for check, fn in checks.items():
                 if alive:

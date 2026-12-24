@@ -113,6 +113,7 @@ last good run; results and logs are in `build/results/tests/`. Failures we know 
 ## Repository layout
 
 - `docs/setup.md`: from a clone to running tests. `docs/building.md`: changing upstream code.
+  [`docs/driver-versions.md`](docs/driver-versions.md): adding a new NVIDIA driver version.
 - `docs/plans/`: the 0.1 plan with status, and the closed experiment plan.
 - `docs/findings/`: results, measurements and what each fix was for, by topic.
 - `patches/`: local patches to the upstream projects, applied in order on the revisions
@@ -127,14 +128,18 @@ last good run; results and logs are in `build/results/tests/`. Failures we know 
   - `qemu/`: vhost-user device config up to 4 KiB; shared-memory mappings kept
     out of the back-end's memory table.
   - `nesbox/`: honour guest PAT on Intel.
-- `viewer/`: `desklab-viewer`, the Wayland viewer (Rust).
+- `viewer/`: `desklab-viewer`, the Wayland viewer with its title bar and menus (Rust).
+- `service/`: `desklab-service`, which runs the VMs and serves [the API](docs/api.md); `service/api`
+  has the API's types and a client for it (Rust). New, and not yet used by the `desklab` command.
+- `manager/`: `desklab-manager`, the window to make, set up, start and stop VMs, a client of the
+  service (Rust, GPUI Kit). New.
 - `tools/present/`: the producer/viewer protocol (`dlp.h`), the test presenter
   (host and guest modes), and `dlp-check` (reads frames back for CRC checks).
 - `desklab`, `cli/`: the command below. `cli/vm.py` starts and stops guests, `cli/checks.py`
   holds the tests, `cli/driver.py` knows the NVIDIA drivers.
 - `guest-tools/`: what goes on the guest tools disk, next to NVIDIA's libraries and the module's
   source: the installer and the part that runs at each start. `cli/tools.py` makes the disk, and
-  `desklab up` attaches it as a CD. Fedora only so far.
+  `desklab up` attaches it as a CD. For Fedora, Pop!_OS and NixOS.
 - `guests/`: one small file per guest: disk, SSH port, sizes. `images`: the installer ISOs,
   with addresses and checksums.
 - `tests/`: unit tests of the command, and the list of known failures.

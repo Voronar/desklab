@@ -2,15 +2,20 @@
 //! in a Wayland window, with no CPU copy: each buffer becomes a wl_buffer
 //! through zwp_linux_dmabuf_v1, and wp_presentation reports when it was shown.
 //!
-//!   desklab-viewer SOCKET [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]] [--qmp QMP.sock]
+//!   desklab-viewer SOCKET [--title NAME] [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]]
+//!                  [--qmp QMP.sock [--agent AGENT.sock]]
 //!
-//! The window can be resized; the picture is scaled to it (src/window.rs).
+//! The window can be resized; the picture is scaled to it (src/window.rs). Its bar has the
+//! VM's name, menus and buttons (src/bar.rs).
 //! With --qmp, keyboard and pointer input in the window go to QEMU (src/input.rs).
+//! --agent is where QEMU's agent in the guest answers, for a clean shutdown.
 //!
 //! The producer listens on SOCKET; the viewer connects and sends HELLO with
 //! the format/modifier pairs the compositor offers. On EOF it prints a summary.
 
+mod bar;
 mod cursor;
+mod draw;
 mod input;
 mod proto;
 mod sync;
@@ -392,12 +397,16 @@ fn main() {
     let mut target_fps = 0.0;
     let mut lead_us: Option<u64> = None; // paced mode: how early to ask; default half a refresh
     let mut qmp_path: Option<String> = None;
+    let mut agent = None;
+    let mut title = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--log" => { i += 1; log_path = args.get(i).cloned(); }
             "--fullscreen" => fullscreen = true,
             "--qmp" => { i += 1; qmp_path = args.get(i).cloned(); }
+            "--agent" => { i += 1; agent = args.get(i).map(Into::into); }
+            "--title" => { i += 1; title = args.get(i).cloned(); }
             "--lead-us" => { i += 1; lead_us = args.get(i).and_then(|s| s.parse().ok()); }
             "--target-fps" => { i += 1; target_fps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.0); }
             s if sock_path.is_none() => sock_path = Some(s.to_string()),
@@ -406,7 +415,7 @@ fn main() {
         i += 1;
     }
     let Some(sock_path) = sock_path else {
-        eprintln!("usage: desklab-viewer SOCKET [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]] [--qmp QMP.sock]");
+        eprintln!("usage: desklab-viewer SOCKET [--title NAME] [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]] [--qmp QMP.sock [--agent AGENT.sock]]");
         std::process::exit(2);
     };
 
@@ -423,9 +432,8 @@ fn main() {
         globals.bind(&qh, 4..=5, ()).expect("zwp_linux_dmabuf_v1 v4+");
     let presentation: wp_presentation::WpPresentation = globals.bind(&qh, 1..=2, ()).expect("wp_presentation");
     let timing: Option<wp_commit_timing_manager_v1::WpCommitTimingManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-    let input = input::Input::new(qmp_path.as_deref());
-    let seat: Option<wl_seat::WlSeat> =
-        if input.enabled() { globals.bind(&qh, 5..=7, ()).ok() } else { None };
+    let input = input::Input::new(qmp_path.as_deref(), agent);
+    let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 5..=7, ()).ok();
     // Tests set DLP_NO_INHIBIT: the host's desktop asks the user before it allows an inhibitor.
     let inhibit_mgr = if input.enabled() && std::env::var_os("DLP_NO_INHIBIT").is_none() { globals.bind(&qh, 1..=1, ()).ok() } else { None };
 
@@ -455,12 +463,13 @@ fn main() {
     let timer = timing.as_ref().map(|m| m.get_timer(&surface, &qh, ()));
     let xs = wm.get_xdg_surface(&surface, &qh, ());
     let top = xs.get_toplevel(&qh, ());
-    top.set_title("desklab viewer".into());
+    top.set_title(title.as_ref().map_or("desklab viewer".into(), |t| format!("{t} - desklab")));
     top.set_app_id("desklab-viewer".into());
     if fullscreen {
         top.set_fullscreen(None);
     }
-    st.win = Some(window::Window::new(&globals, &qh, &compositor, &surface, xs, top, seat.is_some()));
+    st.win = Some(window::Window::new(&globals, &qh, &compositor, &surface, xs, top,
+                                      title.as_deref().unwrap_or("desklab"), seat.is_some()));
     surface.commit();
     st.cursor = Some(cursor::Cursor::new(&globals, &qh, &compositor));
     st.input.setup(&surface, seat, inhibit_mgr);
@@ -554,6 +563,9 @@ fn main() {
             }
         }
         surface.commit();
+        if let Some(w) = win.as_mut() {
+            w.committed();
+        }
         if let Some(r) = recs.get_mut(&p.seq) {
             r.t_commit = now_ns();
         }
@@ -660,12 +672,14 @@ fn main() {
         }
         if let Some(w) = st.win.as_mut() {
             w.relayout();
+            w.refresh(st.input.want_inhibit, st.input.enabled());
             st.input.size = w.size;
             if let Some(c) = st.cursor.as_mut() {
                 c.window(w.size);
                 c.settle();
             }
         }
+        st.input.set_inhibit(&qh);
         st.input.flush();
         queue.flush().expect("viewer: flush");
 
@@ -679,7 +693,7 @@ fn main() {
         let watched = sync.as_ref().map(|s| s.watch()).unwrap_or_default();
         pfd.extend(watched.iter().map(|&(fd, _)| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
         let wake = [frame_done_at, pending.as_ref().map(|_| pending_since + HIDDEN_NS),
-                    st.cursor.as_ref().and_then(|c| c.wake())].into_iter().flatten().min();
+                    st.cursor.as_ref().and_then(|c| c.wake()), st.win.as_ref().and_then(|w| w.wake())].into_iter().flatten().min();
         let timeout = match (eof, wake) {
             (true, _) => 1000,
             (false, Some(at)) => ((at.saturating_sub(now_ns()) + 999_999) / 1_000_000) as i32,

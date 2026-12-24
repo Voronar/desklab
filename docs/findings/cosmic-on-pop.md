@@ -43,3 +43,9 @@ Guest: `cosmic-nvgpu.qcow2` (Pop!_OS 26.04, kernel 7.2.15-76070215), guest tools
 - Over SSH the user has no access to the render node (a desktop login gets it through its seat). NVIDIA's Vulkan then lists the GPU but refuses the device with `VK_ERROR_EXTENSION_NOT_PRESENT`. The presenter ran as the user with the `render` group.
 - COSMIC stores a mode per output (`~/.local/state/cosmic-comp/outputs.ron`). The user's session has 60 Hz stored from before 0008, so it won't take the 120 Hz mode by itself.
 - **No login screen** (2026-12-23, set on this disk, after the snapshot): `[initial_session]` in `/etc/greetd/cosmic-greeter.toml` starts `start-cosmic` as `user` at boot (original: `cosmic-greeter.toml.before-autologin`). COSMIC's idle screen-off, which also locks, and its idle suspend are set to `None` in `~/.config/cosmic/com.system76.CosmicIdle/v1/`. Logging out still shows the login screen. The login keyring stays locked, because no password is typed.
+
+## Guest tools disk on Pop (2026-12-24)
+- On a throwaway copy with Pop's own NVIDIA driver put back first: the installer removed it (18 packages), built the module and switched to the disk in 88 s. The libraries run straight from the ISO.
+- Smoke tests, tab switches (29, none went back) and 599 of 600 frames advancing.
+- `nvidia-kernel-source-620-open` was left behind; the installer now knows names ending in `-open` and `-server` (checked by a unit test only).
+- Not tried: a Pop that never had guest tools.

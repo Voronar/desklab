@@ -102,3 +102,7 @@ Guest: `build/disks/arch-dms.qcow2`, an overlay on `arch.qcow2` (which must not 
 - **Cause of the gap with an app drawing:** the library's frame timing. Only the app's library was changed (`DRAW_ENV=__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS=...`), in the same session. This is the "what is left on Hyprland" effect from patch 0008, larger while panels animate.
 - Not worked around yet: milestone 6. The shell and Hyprland themselves still used 1.0.2 in every NixOS run.
 - Panels only: slightly slower than Arch, and the shell draws more frames (770-810 against 580). Dux is 2.1.2 here and 2.2.1 on Arch; cause not looked into.
+
+## Guest tools disk on NixOS (2026-12-24)
+- `nix/guest-tools.nix` no longer names a driver version. `/run/opengl-driver` has links into `/var/lib/desklab/nvidia`, and a service fills that from the disk: copies the libraries and sets their search path with `patchelf`. Under 2 s when the disk or the system's libraries changed, 0.04 s otherwise.
+- On a throwaway copy with Hyprland: smoke tests, tab switches (29, none went back) and 599 of 600 frames advancing. Hyprland itself has the libraries from there loaded. The virtual power button shuts it down in 2 s.

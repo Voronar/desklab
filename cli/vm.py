@@ -38,7 +38,7 @@ OVMF = Path("/usr/share/OVMF")
 # Per guest, unless its file says otherwise. The VRAM cap leaves the host's desktop its share
 # of this 8 GiB card.
 DEFAULTS = {"cpus": 8, "mem_gib": 8, "vram_mib": 6144, "caps": "graphics,video,utility",
-            "user": "user", "nixos": False, "base": None}
+            "user": "user", "nixos": False, "base": None, "port": 0}
 
 
 class Error(Exception):
@@ -47,6 +47,11 @@ class Error(Exception):
 
 def names():
     return sorted(p.stem for p in (ROOT / "guests").glob("*.toml"))
+
+
+def _created():
+    """Those made through desklab-service, which this command only takes care not to disturb."""
+    return sorted(p.stem for p in (BUILD / "vms").glob("*.toml"))
 
 
 def _start_time(pid):
@@ -93,10 +98,11 @@ class Qmp:
 
 class Guest:
     def __init__(self, name, throwaway=False):
-        if name not in names():
+        if name not in names() and name not in _created():
             raise Error(f"no guest '{name}'; there are: {', '.join(names())}")
         self.name = name
-        self.conf = DEFAULTS | tomllib.loads((ROOT / f"guests/{name}.toml").read_text())
+        self.conf = DEFAULTS | tomllib.loads(
+            (BUILD / f"vms/{name}.toml" if name in _created() else ROOT / f"guests/{name}.toml").read_text())
         self.home = RUN / name
         # A throwaway guest runs on an overlay in its own run dir, so nothing it does is kept.
         self.throwaway = throwaway
@@ -177,6 +183,8 @@ class Guest:
     def up(self, viewer=True, timeout=90, say=lambda *_: None, safe=False):
         """Start it and wait until it answers SSH; in safe mode, where the guest may have no
         SSH yet, only until QEMU runs."""
+        if not self.conf["port"]:
+            raise Error(f"{self.name} was made in the manager; start it there (this command can't yet)")
         for path in (QEMU,) if safe else (QEMU, BACKEND, VIEWER):
             if not path.exists():
                 raise Error(f"missing {path.relative_to(ROOT)}: run scripts/build.sh")
@@ -259,8 +267,11 @@ class Guest:
     def driver_problem(self):
         """Why the running guest can't use the GPU, and what to do; None if its libraries match.
         Asks the guest, as it may have changed since the last start."""
-        p = self.ssh("cat /etc/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1",
-                     timeout=10, check=False)
+        # SSH can answer before the guest has taken the libraries from a new disk; starting the
+        # service that does it waits for that, and does nothing once it's done.
+        p = self.ssh("sudo -n systemctl start desklab-tools.service 2>/dev/null; "
+                     "cat /var/lib/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1",
+                     timeout=30, check=False)
         if p.returncode:
             return None  # no answer says nothing about its libraries
         have, want = p.stdout.strip(), driver.running()
@@ -269,16 +280,15 @@ class Guest:
         if have == want:
             return None
         if self.conf["nixos"]:
-            fix = ["set hostVersion and its hash in nix/guest-tools.nix",
-                   f"desklab switch {self.name} <desktop>"]
+            fix = [f"desklab switch {self.name} <desktop>", f"desklab down {self.name}", f"desklab up {self.name}"]
         else:
-            fix = ["scripts/build.sh userspace", f"VM={self.name} scripts/guest-tools-install.sh"]
-        fix += [f"desklab down {self.name}", f"desklab up {self.name}"]
+            fix = [f"desklab down {self.name}", f"desklab up --safe {self.name}",
+                   "in the guest, open the disk DESKLAB, and in a terminal there run: sudo bash install",
+                   "shut the guest down", f"desklab up {self.name}"]
         what = f"has the libraries of NVIDIA {have}, but the host runs {want}" if have else "has no guest tools"
         return (f"{self.name} {what}, so its desktop can't use the GPU and the window may stay black. "
                 "It runs and answers SSH. To fix it:\n"
-                + "\n".join(f"  {n}. {x}" for n, x in enumerate(fix, 1))
-                + f"\n  To use it before that: desklab down {self.name}, then desklab up --safe {self.name}")
+                + "\n".join(f"  {n}. {x}" for n, x in enumerate(fix, 1)))
 
     def supervise(self, viewer=True, safe=False):
         """Body of `desklab _run`: owns the processes until QEMU exits."""
@@ -286,7 +296,7 @@ class Guest:
             raise SystemExit(1)
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        for name in ("nvgpu.sock", "present.sock", "qmp.sock", "control.sock"):
+        for name in ("nvgpu.sock", "present.sock", "qmp.sock", "control.sock", "agent.sock"):
             (self.run / name).unlink(missing_ok=True)
         c, r = self.conf, self.run
         try:
@@ -321,6 +331,9 @@ class Guest:
                 # One client each: the viewer holds qmp.sock for input, control.sock is ours.
                 "-qmp", f"unix:{r}/qmp.sock,server=on,wait=off",
                 "-qmp", f"unix:{r}/control.sock,server=on,wait=off",
+                # For QEMU's agent in the guest; desklab-service shuts it down that way.
+                "-device", "virtio-serial-pci", "-chardev", f"socket,id=agent,path={r}/agent.sock,server=on,wait=off",
+                "-device", "virtserialport,chardev=agent,name=org.qemu.guest_agent.0",
                 "-serial", f"file:{self.log('serial.log')}"], "qemu.log",
                 # GTK would otherwise read and write the user's desktop settings.
                 env={"GSETTINGS_BACKEND": "memory"} if safe else None)
@@ -358,7 +371,8 @@ class Guest:
     def start_viewer(self, csv="viewer.csv", env=None):
         if self.safe:
             raise Error(f"{self.name} runs in safe mode, in QEMU's own window")
-        return self._spawn("viewer", [VIEWER, self.run / "present.sock", "--qmp", self.run / "qmp.sock",
+        return self._spawn("viewer", [VIEWER, self.run / "present.sock", "--title", self.name,
+                                      "--qmp", self.run / "qmp.sock", "--agent", self.run / "agent.sock",
                                       "--log", self.log(csv)], "viewer.log", env)
 
     def stop_viewer(self):
@@ -441,7 +455,7 @@ def qemu_img(*args):
 
 def active():
     """The guest that runs now, if any (a throwaway one included)."""
-    for name in names():
+    for name in names() + _created():
         for throwaway in (False, True):
             g = Guest(name, throwaway)
             if g.busy():

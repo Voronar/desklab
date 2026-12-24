@@ -92,7 +92,7 @@ class Driver(unittest.TestCase):
         text, last = self.problem("pop", "595.104.02\n")
         self.assertEqual(last, "595.104.02")
         self.assertIn("NVIDIA 595.104.02, but the host runs 595.112.07", text)
-        self.assertIn("guest-tools-install.sh", text)
+        self.assertIn("up --safe pop", text)
         self.assertIn("desklab switch nixos", self.problem("nixos", "595.104.02\n")[0])
         self.assertIn("no guest tools", self.problem("pop", "")[0])
 
@@ -106,6 +106,15 @@ class Tools(unittest.TestCase):
     def test_both_sides_use_the_same_serial(self):
         text = (tools.GUEST / "install").read_text()
         self.assertEqual(set(re.findall(r"QEMU_DVD-ROM_([\w-]+)", text)), {tools.SERIAL})
+
+    def test_the_distros_driver_packages_are_recognised(self):
+        pattern = re.search(r"grep -E '(\^\(lib\)\?nvidia[^']+)'", (tools.GUEST / "install").read_text())[1]
+        for name in ("libnvidia-gl-595:amd64", "nvidia-dkms-620-open:amd64", "nvidia-kernel-source-620-open:amd64",
+                     "nvidia-driver-580-server-open:amd64", "nvidia-firmware-595-595.104.02:amd64",
+                     "xserver-xorg-video-nvidia-595:amd64"):
+            self.assertRegex(name, pattern)
+        for name in ("libnvidia-egl-wayland1:amd64", "nvidia-settings:amd64", "libnvidia-egl-gbm1:amd64"):
+            self.assertNotRegex(name, pattern)
 
     def test_build_leftovers_dont_count_as_source(self):
         with tempfile.TemporaryDirectory() as d:

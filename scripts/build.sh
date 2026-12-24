@@ -6,6 +6,8 @@
 #     qemu       build/qemu/qemu-system-x86_64
 #     backend    build/target/release/vhost-user-nvgpu, nvgpu-userspace
 #     viewer     build/target-viewer/release/desklab-viewer
+#     service    build/target-service/release/desklab-service
+#     manager    build/target-manager/release/desklab-manager (minutes the first time)
 #     tools      the C test tools, in build/exp2 and build/exp4
 #     userspace  build/exp4/nvidia-stage: the host's NVIDIA libraries, for the guest tools
 # Needs: see scripts/check-host.sh and docs/setup.md.
@@ -70,6 +72,10 @@ backend() {
 
 viewer() { cargo build -q --locked --release --manifest-path "$root/viewer/Cargo.toml" --target-dir "$b/target-viewer"; }
 
+service() { cargo build -q --locked --release --manifest-path "$root/service/Cargo.toml" --target-dir "$b/target-service"; }
+
+manager() { cargo build -q --locked --release --manifest-path "$root/manager/Cargo.toml" --target-dir "$b/target-manager"; }
+
 cc_() { # <output> <pkg-config modules or ""> args...
   local out=$1 pc=$2; shift 2
   # shellcheck disable=SC2046,SC2086
@@ -108,9 +114,9 @@ userspace() {
   "$b/target/release/nvgpu-userspace" --stage "$b/exp4/nvidia-stage" >/dev/null
 }
 
-[ $# -gt 0 ] || set -- key sources qemu backend viewer tools userspace
+[ $# -gt 0 ] || set -- key sources qemu backend viewer service manager tools userspace
 for part in "$@"; do
-  case $part in key|sources|qemu|backend|viewer|tools|userspace) ;; *) echo "unknown part: $part" >&2; exit 2 ;; esac
+  case $part in key|sources|qemu|backend|viewer|service|manager|tools|userspace) ;; *) echo "unknown part: $part" >&2; exit 2 ;; esac
 done
 for part in "$@"; do
   t=$SECONDS; echo "== $part"; $part; echo "== $part: $((SECONDS - t)) s"

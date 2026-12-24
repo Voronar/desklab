@@ -8,15 +8,13 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::io::Write as _;
-use std::os::fd::{AsFd, FromRawFd};
 
 use wayland_client::globals::GlobalList;
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_pointer, wl_shm, wl_shm_pool, wl_surface};
-use wayland_client::{delegate_noop, QueueHandle};
+use wayland_client::protocol::{wl_buffer, wl_compositor, wl_pointer, wl_shm, wl_surface};
+use wayland_client::QueueHandle;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
-use crate::{now_ns, proto, State};
+use crate::{now_ns, proto, window, State};
 
 /// The pointer and the guest's image have been still this long: the guest has caught up.
 const STILL_NS: u64 = 60_000_000;
@@ -124,18 +122,9 @@ impl Cursor {
     }
 
     fn set_image(&mut self, w: u32, h: u32, px: &[u8], qh: &QueueHandle<State>) -> bool {
-        let Some(shm) = &self.shm else { return false };
-        let fd = unsafe { libc::memfd_create(c"desklab-cursor".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
+        let Some(b) = self.shm.as_ref().and_then(|s| window::shm_buffer(s, w as i32, h as i32, px, qh, ())) else {
             return false;
-        }
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        if f.write_all(px).is_err() {
-            return false;
-        }
-        let pool = shm.create_pool(f.as_fd(), px.len() as i32, qh, ());
-        let b = pool.create_buffer(0, w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888, qh, ());
-        pool.destroy();
+        };
         self.size = (w as i32, h as i32);
         if !self.told {
             self.told = true;
@@ -167,9 +156,6 @@ impl Cursor {
         ptr.set_cursor(*serial, Some(&self.surface), s(self.hot.0), s(self.hot.1));
     }
 }
-
-delegate_noop!(State: ignore wl_shm::WlShm);
-delegate_noop!(State: wl_shm_pool::WlShmPool);
 
 #[cfg(test)]
 mod tests {

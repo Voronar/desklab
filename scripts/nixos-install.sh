@@ -17,7 +17,7 @@ live() { "$root/scripts/gssh" -o LogLevel=ERROR "$@"; }
 
 main() {
   [ ! -e "$disk" ] || { echo "$disk exists; move it away to install again" >&2; exit 1; }
-  grep -q "^ *$conf = " "$root/nix/flake.nix" || { echo "no configuration $conf in nix/flake.nix" >&2; exit 1; }
+  grep -qE "^ *$conf = " "$root/nix/flake.nix" || { echo "no configuration $conf in nix/flake.nix" >&2; exit 1; }
   [ -d "$root/upstream/virtio-nvgpu" ] || { echo "run scripts/build.sh first" >&2; exit 1; }
   "$root/scripts/build.sh" key >/dev/null
   "$root/scripts/images.sh" fetch nixos >&2

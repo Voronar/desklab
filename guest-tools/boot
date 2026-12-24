@@ -43,7 +43,8 @@ X
     [ "$old" = "$dver" ] || { dkms remove "$name/$old" --all >/dev/null 2>&1 || true; rm -rf "/usr/src/$name-$old"; }
   done
   modinfo virtio_gpu_nv >/dev/null || { echo "module: not found after its install" >&2; exit 1; }
-  dracut -q -f --kver "$(uname -r)" >"$log" 2>&1 || { tail -5 "$log" >&2; exit 1; }
+  if command -v update-initramfs >/dev/null; then update-initramfs -u -k "$(uname -r)"
+  else dracut -q -f --kver "$(uname -r)"; fi >"$log" 2>&1 || { tail -5 "$log" >&2; exit 1; }
   mkdir -p $state
   echo "$id" > $state/module-id
   rm -f "$log"

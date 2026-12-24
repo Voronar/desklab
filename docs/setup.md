@@ -60,7 +60,7 @@ Pop has no unattended installer.
    scripts/run-control-vm.sh safe build/disks/pop-base.qcow2 "$(scripts/images.sh path pop)"
    ```
    Click through it: erase the disk, no encryption, user `user`, password `user`. Shut down at the end.
-2. Start the disk without the ISO: `scripts/run-control-vm.sh safe build/disks/pop-base.qcow2`. In a terminal in the guest, with the contents of `build/ssh/desklab_ed25519.pub` in place of `KEY`:
+2. Start the disk with the guest tools disk instead of the ISO: `TOOLS=1 scripts/run-control-vm.sh safe build/disks/pop-base.qcow2`. In a terminal in the guest, with the contents of `build/ssh/desklab_ed25519.pub` in place of `KEY`:
    ```
    sudo apt install -y openssh-server
    mkdir -p -m 700 ~/.ssh && echo 'KEY' >> ~/.ssh/authorized_keys
@@ -84,23 +84,43 @@ Pop has no unattended installer.
 
 The tests open no window on your desktop: the viewer runs on a private, invisible GNOME Shell. Only `./desklab test perf` shows its window, because it measures your real screen. It opens in the right half of the screen and doesn't ask about shortcuts, but each new window takes the keyboard focus.
 
-The viewer's window can be resized by its edges and corners (just outside the picture), tiled and maximized; the picture is scaled and keeps its shape.
+### The guest's window
+
+- **Size:** pull its edges and corners (just outside the window), tile it or maximize it. The picture is scaled and keeps its shape, with black beside it where it doesn't fit.
+- **Closing it leaves the guest running;** `./desklab view <guest>` opens it again. To end the guest, use Machine > Shut down.
+- **Machine:** shut down, reset, cut the power. The last two need a second click.
+- **View:** full screen, and the picture's actual size. In full screen, rest the pointer at the middle of the top edge to get the bar.
+- **Keys:** who gets Super, Alt+Tab and the like, and combinations that the host would take for itself.
+- **Right Ctrl:** a tap on it alone switches who gets the shortcuts; Right Ctrl + F is full screen, there and back. So the guest never gets Right Ctrl + F; Left Ctrl + F goes to it as usual.
 
 `./desklab test full` without a name tests every guest in `guests/`, so name the ones you installed. Keep the host's screen on and unlocked while a guest runs: if the GPU goes to sleep, the guest can stop for good.
 
+## A VM of your own, with the manager
+
+```
+build/target-manager/release/desklab-manager
+```
+
+It starts the service by itself. **New virtual machine** asks for a name, the installer (an ISO file) and sizes, and then leads through three steps:
+1. **System.** The VM starts in safe mode, in QEMU's own window. Install as on any computer and let the installer restart. Leave the disk unencrypted: with acceleration there is no picture before the guest's module is loaded, so the question for the password would probably not show (not tried).
+2. **Guest tools.** In the new system, open the disk DESKLAB in the file manager, open a terminal in that folder and run `sudo bash install`.
+3. **Graphics card.** The manager shuts the VM down and starts it with acceleration, in desklab's window. If no picture comes, it leads back to step 2.
+
+You say when a step is done; the step is kept with the VM, so the manager can be closed at any time, and VMs go on without it. It works with Fedora, Ubuntu and Pop!_OS. For NixOS, see the README on the disk; other systems stay in safe mode.
+
+- **Settings:** processors, memory, video memory and the installer. A running VM gets them at its next start. The name and the disk's size stay as they are.
+- **More** (while it is off): save the disk's present state, go back to it, delete the VM. There is one saved state per VM, and a new one replaces it. Only VMs made here can be deleted, not the test guests of section 3.
+- **Guest tools,** in the details of a VM that runs with acceleration: `not connected`, `connected, no picture yet` or `working`.
+
+These VMs have no SSH port, and the `desklab` command doesn't start them yet. Their settings are in `build/vms/`, their disks in `build/disks/`.
+
 ## When the host's NVIDIA driver changes
 
-A guest needs the libraries of exactly the host's driver version. There are two ways to give it those.
+Nothing to do in the guests. They need the libraries of exactly the host's driver version, and `desklab up` attaches those as a CD named DESKLAB, made for the driver that runs now. Fedora and Pop!_OS use them straight from the disk; NixOS copies them at its next start.
 
-**From the guest tools disk** (Fedora only so far, and new). `desklab up` attaches a CD named DESKLAB with the libraries for the host's current driver. Start the guest once with `--safe`, open a terminal in that disk's folder in the guest and run `sudo bash install` (about a minute, needs the internet). From then on the guest uses the libraries straight from the disk, and a new host driver needs no step in the guest. If a newer desklab brings a newer kernel module, the guest builds it in the background and uses it from its next start.
+A newer desklab can also bring a newer kernel module. Fedora and Pop!_OS build it in the background and use it from their next start; NixOS needs `./desklab switch nixos <desktop>`. `desklab test` does this by itself before testing: it runs on throwaway copies, which would otherwise start with the old module every time.
 
-**Copied into the guest over SSH** (what the install scripts above still do). After an update, `desklab up` says that they differ and lists the steps for that guest. For a stock one:
-
-```
-scripts/build.sh userspace
-VM=fedora-gnome scripts/guest-tools-install.sh     # while it runs
-./desklab down fedora-gnome && ./desklab up fedora-gnome
-```
+To add the guest tools to a guest that has none, start it with `--safe`, open a terminal in that disk's folder in the guest and run `sudo bash install` (about a minute, needs the internet). The install scripts above do the same over SSH.
 
 `./desklab up --safe <guest>` starts a guest without the NVIDIA driver, unaccelerated and in QEMU's own window. Use it when the driver doesn't work or the desktop shows no picture. Closing that window does nothing; shut the guest down inside, or with `desklab down`.
 

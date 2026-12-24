@@ -12,7 +12,10 @@
         system = "x86_64-linux";
         modules = [ ./base.nix ] ++ modules;
       };
-      desktop = module: guest [ ./guest-tools.nix ./session.nix module ];
+      desktop = name: module: guest [
+        ./guest-tools.nix ./session.nix module
+        { environment.etc."desklab/configuration".text = name; } # for `desklab test`
+      ];
     in
     {
       nixosConfigurations = {
@@ -22,11 +25,12 @@
         nvgpu = guest [ ./guest-tools.nix ];
 
         # Desktops.
-        hyprland = desktop ./desktops/hyprland.nix;
-        hyprland-dux = desktop ./desktops/hyprland-dux.nix;
-        hyprland-noctalia = desktop ./desktops/hyprland-noctalia.nix;
-        niri = desktop ./desktops/niri.nix;
-        niri-noctalia = desktop ./desktops/niri-noctalia.nix;
+      } // nixpkgs.lib.mapAttrs desktop {
+        hyprland = ./desktops/hyprland.nix;
+        hyprland-dux = ./desktops/hyprland-dux.nix;
+        hyprland-noctalia = ./desktops/hyprland-noctalia.nix;
+        niri = ./desktops/niri.nix;
+        niri-noctalia = ./desktops/niri-noctalia.nix;
       };
     };
 }

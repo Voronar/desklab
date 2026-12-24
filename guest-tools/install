@@ -18,17 +18,25 @@ quiet() { # log name, command...: output only on failure
 }
 . /etc/os-release
 case " $ID ${ID_LIKE:-} " in
-  *" fedora "*) gbmdir=/usr/lib64/gbm ;;
+  *" fedora "*) family=fedora gbmdir=/usr/lib64/gbm ;;
+  *" debian "*|*" ubuntu "*) family=debian gbmdir=/usr/lib/x86_64-linux-gnu/gbm ;;
+  *" nixos "*) log "on NixOS, add the module in $here/nixos to your configuration (see README.txt)"; exit 1 ;;
   *) log "$ID is not supported by this disk yet"; exit 1 ;;
 esac
 
 log "1/3 compiler, kernel headers and a trial build (takes a minute or two)"
-pkgs=$(rpm -qa --qf '%{NAME}\n' | grep -E '^(akmod-|kmod-|xorg-x11-drv-)nvidia' || true)
-[ -z "$pkgs" ] || { log "remove the distro's NVIDIA driver first: $(echo $pkgs)"; exit 1; }
-# dkms wants kernel-devel-matched; without a version that brings in a second, newer kernel.
-quiet packages dnf install -y dkms gcc make egl-wayland "kernel-devel-matched-$(uname -r)"
-# The line above may upgrade libzstd alone; zstd refuses another version, and dracut needs it.
-quiet zstd dnf upgrade -y zstd
+if [ $family = fedora ]; then
+  pkgs=$(rpm -qa --qf '%{NAME}\n' | grep -E '^(akmod-|kmod-|xorg-x11-drv-)nvidia' || true)
+  [ -z "$pkgs" ] || { log "remove the distro's NVIDIA driver first: $(echo $pkgs)"; exit 1; }
+  # dkms wants kernel-devel-matched; without a version that brings in a second, newer kernel.
+  quiet packages dnf install -y dkms gcc make egl-wayland qemu-guest-agent "kernel-devel-matched-$(uname -r)"
+  # The line above may upgrade libzstd alone; zstd refuses another version, and dracut needs it.
+  quiet zstd dnf upgrade -y zstd
+else
+  export DEBIAN_FRONTEND=noninteractive
+  apt_get() { apt-get install -y dkms gcc make libnvidia-egl-wayland1 qemu-guest-agent "linux-headers-$(uname -r)"; }
+  apt_get >/dev/null 2>&1 || { quiet lists apt-get update; quiet packages apt_get; }
+fi
 cp -r "$here/src" "$work/trial"
 quiet trial make -j"$(nproc)" -C "/lib/modules/$(uname -r)/build" M="$work/trial" CONFIG_VIRTIO_GPU_NV=m modules
 
@@ -49,6 +57,17 @@ install nvidia_peermem /bin/false
 blacklist spi_virtio
 install spi_virtio /bin/false
 X
+if [ $family = debian ]; then
+  for u in nvidia-powerd nvidia-persistenced; do systemctl disable --now "$u" >/dev/null 2>&1 || true; done
+  # The distro's own driver, which images for NVIDIA computers bring: its libraries are of another
+  # release. Pieces that don't depend on the release (libnvidia-egl-wayland1) stay.
+  pkgs=$(dpkg-query -W -f '${Package}:${Architecture} ${db:Status-Abbrev}\n' | awk '$2 ~ /^ii/ {print $1}' |
+    grep -E '^(lib)?nvidia-.*-[0-9]{3}(-open|-server)*(-[0-9.]+)?:|^xserver-xorg-video-nvidia-[0-9]{3}:' || true)
+  if [ -n "$pkgs" ]; then
+    log "removing the distro's NVIDIA driver: $(echo $pkgs | wc -w) packages"
+    quiet remove apt-get remove -y --purge $pkgs
+  fi
+fi
 ! command -v restorecon >/dev/null || restorecon -F /etc/modprobe.d/desklab-nvgpu.conf
 bash "$here/boot" module || { log "failed. The libraries and settings are as they were"; exit 1; }
 
@@ -114,6 +133,7 @@ X
 cat > /etc/udev/rules.d/90-desklab.rules <<'X'
 SUBSYSTEM=="block", ENV{ID_SERIAL}=="QEMU_DVD-ROM_desklab-tools", ENV{UDISKS_IGNORE}="1"
 X
+if [ $family = fedora ]; then
 # A new kernel becomes the default even when the module did not build for it, and would start
 # without a picture. Runs after DKMS and after the boot entry is chosen.
 mkdir -p /etc/kernel/install.d
@@ -127,6 +147,7 @@ echo "desklab: no virtio_gpu_nv for kernel $2, the default stays $(uname -r). Se
 exit 0
 X
 chmod 755 /etc/kernel/install.d/99-zz-desklab.install
+fi
 if command -v restorecon >/dev/null; then
   restorecon -RF /opt/desklab /etc/kernel /etc/ld.so.conf.d /etc/modprobe.d /etc/glvnd /etc/vulkan /etc/egl \
     /etc/systemd/system /etc/udev/rules.d /usr/share/nvidia $gbmdir /usr/local/bin /usr/local/libexec 2>/dev/null || true
@@ -135,4 +156,4 @@ fi
 udevadm control --reload
 systemctl daemon-reload
 systemctl enable -q desklab-tools.service
-log "done. Shut down, then start the virtual machine without --safe"
+log "done. Go on in the manager, or shut down and start the virtual machine without safe mode"

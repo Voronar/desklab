@@ -7,6 +7,7 @@
 #      honor guest PAT, required on Intel hosts for blob/host-visible memory).
 #      HEADLESS=1  no window (unattended installs)
 #      SSH_PORT=<port>  instead of 2222, here and for scripts/gssh
+#      TOOLS=1  attach the guest tools disk, as `desklab up` does
 #      SEED=<iso>  attach an installer's answer disk (see scripts/fedora-install.sh).
 #      SSHKEY=<.pub>  allow this key for root in a guest whose systemd reads SMBIOS
 #             credentials (NixOS live ISO, see scripts/nixos-install.sh).
@@ -66,6 +67,10 @@ if [ -n "${SSHKEY:-}" ]; then
   # provision.conf, which the simpler ssh.authorized_keys.root credential needs.)
   cred=$(printf 'd /root/.ssh 0700 root root -\nf+ /root/.ssh/authorized_keys 0600 root root - %s\n' "$(cat "$SSHKEY")" | base64 -w0)
   args+=(-smbios "type=11,value=io.systemd.credential.binary:tmpfiles.extra=$cred")
+fi
+if [ -n "${TOOLS:-}" ]; then
+  tools=$(python3 -I "$root/cli/tools.py" iso)
+  args+=(-drive if=none,id=tools,file="$tools",format=raw,media=cdrom,readonly=on -device ide-cd,drive=tools,serial=desklab-tools)
 fi
 [ -n "${SEED:-}" ] && args+=(-drive file="$SEED",if=virtio,format=raw,readonly=on)
 

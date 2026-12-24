@@ -10,11 +10,13 @@
 //!
 //! Host shortcuts (Super, Alt+Tab) are inhibited while the window has keyboard
 //! focus, through zwp_keyboard_shortcuts_inhibit_v1; a tap on Right Ctrl alone
-//! toggles that (the key itself still reaches the guest).
+//! toggles that (the key itself still reaches the guest). Right Ctrl + F is full screen.
+//! What happens on the bar and the edges is not for the guest: src/window.rs.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
@@ -22,11 +24,11 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 };
 
-use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
-
+use crate::bar::Action;
 use crate::State;
 
 const KEY_RIGHTCTRL: u32 = 97;
+const KEY_F: u32 = 33;
 const ABS_MAX: f64 = 32767.0;
 
 /// Linux evdev keycode -> QEMU qnum. Codes 1..=83 are the same number in both.
@@ -75,21 +77,21 @@ fn button_name(code: u32) -> Option<&'static str> {
 
 pub struct Input {
     qmp: Option<UnixStream>,
+    /// Where QEMU's agent in the guest answers, if it is there.
+    agent: Option<PathBuf>,
     /// JSON InputEvent objects waiting for the next flush.
     events: Vec<String>,
     held_keys: HashSet<u32>,
     held_buttons: HashSet<u32>,
     /// Size of the picture on the desktop: pointer coordinates are relative to it.
     pub size: (i32, i32),
-    /// Set while the pointer is on the window's border instead: its enter serial, and the edge.
-    border: Option<(u32, ResizeEdge)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     surface: Option<wl_surface::WlSurface>,
-    seat: Option<wl_seat::WlSeat>,
+    pub seat: Option<wl_seat::WlSeat>,
     inhibit_mgr: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
-    want_inhibit: bool,
+    pub want_inhibit: bool,
     focused: bool,
     rctrl_alone: bool,
     scroll_acc: (f64, f64),
@@ -98,14 +100,14 @@ pub struct Input {
 
 impl Input {
     /// `qmp`: QEMU's QMP socket, or None to show frames only.
-    pub fn new(qmp_path: Option<&str>) -> Input {
+    pub fn new(qmp_path: Option<&str>, agent: Option<PathBuf>) -> Input {
         let qmp = qmp_path.and_then(|p| match qmp_connect(p) {
             Ok(s) => { println!("viewer: input -> QMP {p}"); Some(s) }
             Err(e) => { eprintln!("viewer: QMP {p}: {e}; input not forwarded"); None }
         });
         Input {
-            qmp, events: Vec::new(), held_keys: HashSet::new(), held_buttons: HashSet::new(),
-            size: (0, 0), border: None, pointer: None, keyboard: None, surface: None, seat: None,
+            qmp, agent, events: Vec::new(), held_keys: HashSet::new(), held_buttons: HashSet::new(),
+            size: (0, 0), pointer: None, keyboard: None, surface: None, seat: None,
             inhibit_mgr: None, inhibitor: None, want_inhibit: true, focused: false, rctrl_alone: false,
             scroll_acc: (0.0, 0.0), sent: 0,
         }
@@ -163,6 +165,49 @@ impl Input {
         }
     }
 
+    /// A QMP command without arguments.
+    pub fn command(&mut self, name: &str) {
+        let Some(s) = self.qmp.as_mut() else { return };
+        println!("viewer: {name}");
+        if let Err(e) = s.write_all(format!("{{\"execute\":\"{name}\"}}\n").as_bytes()) {
+            eprintln!("viewer: QMP {name}: {e}");
+        }
+    }
+
+    /// Asks the guest to shut down, as desklab-service does: through QEMU's agent, and with
+    /// the power button when none answers (some desktops then ask their user).
+    pub fn shut_down(&mut self) {
+        let Some(mut qmp) = self.qmp.as_ref().and_then(|s| s.try_clone().ok()) else { return };
+        let agent = self.agent.clone();
+        println!("viewer: asking the guest to shut down");
+        std::thread::spawn(move || {
+            let asked = agent.ok_or_else(|| std::io::ErrorKind::NotFound.into()).and_then(|a| agent_shutdown(&a));
+            if let Err(e) = asked {
+                println!("viewer: no agent in the guest ({e}); pressing its power button");
+                if let Err(e) = qmp.write_all(b"{\"execute\":\"system_powerdown\"}\n") {
+                    eprintln!("viewer: QMP system_powerdown: {e}");
+                }
+            }
+        });
+    }
+
+    /// Presses these keys together and lets them go.
+    pub fn tap(&mut self, codes: &[u32]) {
+        for &c in codes {
+            self.key(c, true);
+        }
+        self.flush();
+        for &c in codes.iter().rev() {
+            self.key(c, false);
+        }
+        self.flush();
+    }
+
+    pub fn toggle_shortcuts(&mut self) {
+        self.want_inhibit = !self.want_inhibit;
+        println!("viewer: host shortcuts {}", if self.want_inhibit { "go to the guest" } else { "stay on the host" });
+    }
+
     fn key(&mut self, code: u32, down: bool) {
         let Some(q) = qnum(code) else { return };
         if down { self.held_keys.insert(code); } else if !self.held_keys.remove(&code) { return; }
@@ -207,7 +252,8 @@ impl Input {
         self.flush();
     }
 
-    fn set_inhibit(&mut self, qh: &QueueHandle<State>) {
+    /// Asks the desktop for its shortcuts, or gives them back, if that has changed.
+    pub fn set_inhibit(&mut self, qh: &QueueHandle<State>) {
         let on = self.want_inhibit && self.focused;
         match (on, self.inhibitor.is_some()) {
             (true, false) => {
@@ -218,6 +264,29 @@ impl Input {
             (false, true) => self.inhibitor.take().unwrap().destroy(),
             _ => {}
         }
+    }
+}
+
+/// Fails within 2 s when no agent answers.
+fn agent_shutdown(socket: &Path) -> std::io::Result<()> {
+    let mut s = UnixStream::connect(socket)?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
+    // The channel may hold answers to someone before us; ours is the one with our number.
+    let id = std::process::id();
+    s.write_all(format!("{{\"execute\":\"guest-sync\",\"arguments\":{{\"id\":{id}}}}}\n").as_bytes())?;
+    let mut lines = BufReader::new(s.try_clone()?).lines();
+    loop {
+        let line = lines.next().ok_or(std::io::ErrorKind::UnexpectedEof)??;
+        if line.replace(' ', "").contains(&format!("\"return\":{id}}}")) {
+            break;
+        }
+    }
+    // It answers only when it can't.
+    s.write_all(b"{\"execute\":\"guest-shutdown\"}\n")?;
+    match lines.next() {
+        Some(Ok(line)) if line.contains("\"error\"") => Err(std::io::Error::other(line)),
+        _ => Ok(()),
     }
 }
 
@@ -256,32 +325,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(st: &mut Self, ptr: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(),
-             _: &Connection, qh: &QueueHandle<Self>) {
+             _: &Connection, _: &QueueHandle<Self>) {
         use wl_pointer::Event;
-        let inp = &mut st.input;
-        if let Some(win) = st.win.as_mut() {
-            // The border resizes the window; nothing on it is for the guest.
-            match (&ev, inp.border) {
-                (Event::Enter { serial, surface, surface_x, surface_y }, _) if win.is_border(surface) => {
-                    inp.border = Some((*serial, win.hover(ptr, *serial, *surface_x, *surface_y, qh)));
-                    return;
-                }
-                (Event::Motion { surface_x, surface_y, .. }, Some((serial, _))) => {
-                    inp.border = Some((serial, win.hover(ptr, serial, *surface_x, *surface_y, qh)));
-                    return;
-                }
-                (Event::Button { serial, button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. },
-                 Some((_, edge))) => {
-                    if let Some(seat) = &inp.seat {
-                        win.start_resize(seat, *serial, edge);
-                    }
-                    return;
-                }
-                (Event::Leave { .. }, Some(_)) => { inp.border = None; return; }
-                (Event::Button { .. } | Event::Axis { .. } | Event::AxisDiscrete { .. }, Some(_)) => return,
-                _ => {}
-            }
+        if st.window_pointer(ptr, &ev) {
+            return;
         }
+        let inp = &mut st.input;
         match ev {
             Event::Enter { serial, surface_x, surface_y, .. } => {
                 // Invisible until the guest says what its pointer looks like; without a
@@ -311,8 +360,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             Event::Button { button, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 if let Some(n) = button_name(button) {
-                    if down { inp.held_buttons.insert(button); } else { inp.held_buttons.remove(&button); }
-                    inp.button(n, down);
+                    // One that went down on the window's own parts isn't the guest's to release.
+                    let news = if down { inp.held_buttons.insert(button) } else { inp.held_buttons.remove(&button) };
+                    if news {
+                        inp.button(n, down);
+                    }
                 }
             }
             Event::AxisDiscrete { axis, discrete } => {
@@ -373,16 +425,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 inp.focused = false;
                 inp.release_all();
                 inp.set_inhibit(qh);
+                if let Some(w) = st.win.as_mut() {
+                    w.close_menu();
+                }
             }
             Event::Key { key, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                if down && st.win.as_ref().is_some_and(|w| w.menu_open()) {
+                    if let Some(a) = st.win.as_mut().and_then(|w| w.menu_key(key)) {
+                        st.act(a);
+                    }
+                    return;
+                }
+                if (key, down) == (KEY_F, true) && inp.rctrl_alone {
+                    // To the guest it was a tap on Right Ctrl.
+                    inp.rctrl_alone = false;
+                    inp.key(KEY_RIGHTCTRL, false);
+                    inp.flush();
+                    st.act(Action::FullScreen);
+                    return;
+                }
                 if key == KEY_RIGHTCTRL {
                     if down {
                         inp.rctrl_alone = true;
-                    } else if inp.rctrl_alone {
-                        inp.want_inhibit = !inp.want_inhibit;
-                        println!("viewer: host shortcuts {}", if inp.want_inhibit { "go to the guest" } else { "stay on the host" });
-                        inp.set_inhibit(qh);
+                    } else if std::mem::take(&mut inp.rctrl_alone) {
+                        inp.toggle_shortcuts();
                     }
                 } else if down {
                     inp.rctrl_alone = false;

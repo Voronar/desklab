@@ -55,7 +55,7 @@ install() {
 }
 
 tools() {
-  boot
+  TOOLS=1 boot
   for i in $(seq 90); do timeout 5 "$root/scripts/gssh" true 2>/dev/null && break; sleep 1; done
   [ "$i" -lt 90 ] || { echo "$name: no SSH" >&2; exit 1; }
   "$root/scripts/guest-tools-install.sh"
