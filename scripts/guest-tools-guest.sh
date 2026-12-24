@@ -80,7 +80,7 @@ cp "$opt/share/vulkan/implicit_layer.d/nvidia_layers.json" /etc/vulkan/implicit_
 # GBM and X platforms from the host. 10_nvidia_wayland.json stays with the distro's
 # egl-wayland package. NVIDIA prefers the newer egl-wayland2 (09_nvidia_wayland2.json), which
 # starts a frame only when the last one is reported as shown; here that report comes a few ms
-# into the refresh, and programs drop to half rate for seconds at a time (docs/exp-findings.md).
+# into the refresh, and programs drop to half rate for seconds at a time (docs/findings/frame-rates-and-pointer.md).
 # So it is used only when the older one is missing.
 v1=$(ls /usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json 2>/dev/null || true)
 [ -z "$v1" ] || rm -f /etc/egl/egl_external_platform.d/09_nvidia_wayland2.json

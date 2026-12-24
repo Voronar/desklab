@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Installs the desklab guest tools from this disk; run it once, as root, in the guest.
+#   - virtio_gpu_nv, the GPU's kernel module, built here by DKMS for the guest's kernel
+#   - a service that mounts this disk at each start; NVIDIA's libraries, which must be of the
+#     host driver's version, are used straight from it and never copied
+#   - NVIDIA's own kernel modules and nouveau kept from loading
+# Running it again repairs or updates an installation, the older one over SSH included.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+[ $EUID = 0 ] || exec sudo bash "$here/install" "$@"
+mnt=/opt/desklab/disk
+work=$(mktemp -d /var/tmp/desklab.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+log() { echo "guest tools: $*" >&2; }
+quiet() { # log name, command...: output only on failure
+  local l=$work/$1.log; shift
+  "$@" >"$l" 2>&1 || { tail -20 "$l" >&2; log "failed: $*. Nothing was changed except for the packages"; exit 1; }
+}
+. /etc/os-release
+case " $ID ${ID_LIKE:-} " in
+  *" fedora "*) gbmdir=/usr/lib64/gbm ;;
+  *) log "$ID is not supported by this disk yet"; exit 1 ;;
+esac
+
+log "1/3 compiler, kernel headers and a trial build (takes a minute or two)"
+pkgs=$(rpm -qa --qf '%{NAME}\n' | grep -E '^(akmod-|kmod-|xorg-x11-drv-)nvidia' || true)
+[ -z "$pkgs" ] || { log "remove the distro's NVIDIA driver first: $(echo $pkgs)"; exit 1; }
+# dkms wants kernel-devel-matched; without a version that brings in a second, newer kernel.
+quiet packages dnf install -y dkms gcc make egl-wayland "kernel-devel-matched-$(uname -r)"
+# The line above may upgrade libzstd alone; zstd refuses another version, and dracut needs it.
+quiet zstd dnf upgrade -y zstd
+cp -r "$here/src" "$work/trial"
+quiet trial make -j"$(nproc)" -C "/lib/modules/$(uname -r)/build" M="$work/trial" CONFIG_VIRTIO_GPU_NV=m modules
+
+log "2/3 the kernel module"
+# There is no NVIDIA PCI device, and nvidia.ko would take char major 195 from virtio_gpu_nv.
+cat > /etc/modprobe.d/desklab-nvgpu.conf <<'X'
+# desklab guest tools: the GPU is virtio-nvgpu (virtio_gpu_nv). NVIDIA's own
+# kernel modules and nouveau must not load.
+blacklist nouveau
+install nouveau /bin/false
+install nvidia /bin/false
+install nvidia_drm /bin/false
+install nvidia_modeset /bin/false
+install nvidia_uvm /bin/false
+install nvidia_peermem /bin/false
+# virtio-nvgpu uses virtio device id 45, which the virtio spec (and Linux,
+# VIRTIO_ID_SPI) assigns to SPI; a distro kernel's spi_virtio would bind it first.
+blacklist spi_virtio
+install spi_virtio /bin/false
+X
+! command -v restorecon >/dev/null || restorecon -F /etc/modprobe.d/desklab-nvgpu.conf
+bash "$here/boot" module || { log "failed. The libraries and settings are as they were"; exit 1; }
+
+log "3/3 libraries and settings"
+# The libraries, as links and paths into the mounted disk. Without the disk they lead nowhere,
+# and programs use Mesa.
+rm -rf /opt/desklab/nvidia
+mkdir -p $mnt $gbmdir /etc/glvnd/egl_vendor.d /etc/vulkan/icd.d /etc/vulkan/implicit_layer.d \
+  /etc/egl/egl_external_platform.d /usr/share/nvidia /usr/local/bin /usr/local/libexec
+echo "$mnt/nvidia/lib" > /etc/ld.so.conf.d/00-desklab-nvidia.conf
+ln -sfn $mnt/nvidia/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json
+ln -sfn $mnt/nvidia/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json
+ln -sfn $mnt/nvidia/share/vulkan/implicit_layer.d/nvidia_layers.json /etc/vulkan/implicit_layer.d/nvidia_layers.json
+ln -sfn $mnt/nvidia/application-profiles-rc /usr/share/nvidia/nvidia-application-profiles-rc
+rm -f /usr/share/nvidia/nvidia-application-profiles-*[0-9]-rc
+# GBM and X only: Wayland's comes from the distro's egl-wayland. The newer egl-wayland2 makes
+# programs drop to half rate here (docs/findings/frame-rates-and-pointer.md in desklab).
+rm -f /etc/egl/egl_external_platform.d/09_nvidia_wayland2.json
+for j in "$here"/egl/*.json; do ln -sfn "$mnt/egl/${j##*/}" /etc/egl/egl_external_platform.d/; done
+ln -sfn $mnt/nvidia/lib/libnvidia-allocator.so.1 $gbmdir/nvidia-drm_gbm.so
+for b in nvidia-smi nvidia-debugdump; do ln -sfn $mnt/nvidia/bin/$b /usr/local/bin/$b; done
+
+# The service. It only finds and mounts the disk; the rest is on the disk, so it stays current.
+cat > /usr/local/libexec/desklab-start <<'X'
+#!/usr/bin/bash
+# desklab guest tools: mounts their disk, then runs its part of this start.
+dev=/dev/disk/by-id/ata-QEMU_DVD-ROM_desklab-tools mnt=/opt/desklab/disk
+for _ in $(seq 50); do [ -e $dev ] && break; sleep 0.1; done
+[ -e $dev ] || { echo "no guest tools disk: the desktop starts without the GPU"; exit 0; }
+if ! mountpoint -q $mnt; then
+  # Without a label of their own, SELinux would treat the libraries as files on a foreign CD.
+  label=; selinuxenabled 2>/dev/null && label=,context=system_u:object_r:lib_t:s0
+  mount -t iso9660 -o "ro,nosuid,nodev$label" $dev $mnt || exit 1
+fi
+exec /usr/bin/bash $mnt/boot "$1"
+X
+chmod 755 /usr/local/libexec/desklab-start
+cat > /etc/systemd/system/desklab-tools.service <<'X'
+[Unit]
+Description=desklab guest tools: NVIDIA libraries of the host's version
+After=local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/desklab-start libraries
+
+[Install]
+WantedBy=graphical.target multi-user.target
+X
+cat > /etc/systemd/system/desklab-module.service <<'X'
+[Unit]
+Description=desklab guest tools: newer kernel module, used from the next start
+After=desklab-tools.service
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/local/libexec/desklab-start module
+X
+# Installed, the disk is no longer something to click on.
+cat > /etc/udev/rules.d/90-desklab.rules <<'X'
+SUBSYSTEM=="block", ENV{ID_SERIAL}=="QEMU_DVD-ROM_desklab-tools", ENV{UDISKS_IGNORE}="1"
+X
+# A new kernel becomes the default even when the module did not build for it, and would start
+# without a picture. Runs after DKMS and after the boot entry is chosen.
+mkdir -p /etc/kernel/install.d
+cat > /etc/kernel/install.d/99-zz-desklab.install <<'X'
+#!/usr/bin/bash
+[ "$1" = add ] || exit 0
+modinfo -k "$2" virtio_gpu_nv >/dev/null 2>&1 && exit 0
+old=/boot/vmlinuz-$(uname -r)
+[ "$2" != "$(uname -r)" ] && [ -e "$old" ] && grubby --set-default "$old" >/dev/null
+echo "desklab: no virtio_gpu_nv for kernel $2, the default stays $(uname -r). See: dkms status" >&2
+exit 0
+X
+chmod 755 /etc/kernel/install.d/99-zz-desklab.install
+if command -v restorecon >/dev/null; then
+  restorecon -RF /opt/desklab /etc/kernel /etc/ld.so.conf.d /etc/modprobe.d /etc/glvnd /etc/vulkan /etc/egl \
+    /etc/systemd/system /etc/udev/rules.d /usr/share/nvidia $gbmdir /usr/local/bin /usr/local/libexec 2>/dev/null || true
+fi
+
+udevadm control --reload
+systemctl daemon-reload
+systemctl enable -q desklab-tools.service
+log "done. Shut down, then start the virtual machine without --safe"

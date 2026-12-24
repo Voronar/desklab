@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# The guest tools' part of a start; run as root by desklab-start, from the mounted disk.
+#   boot libraries   before the desktop: make this disk's NVIDIA libraries the ones in use
+#   boot module      build the kernel module from this disk's source, if it isn't yet
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+state=/opt/desklab
+name=virtio-gpu-nv id=$(cat "$here/MODULE")
+dver=0.1.$id
+
+libraries() {
+  if [ "$(cat $state/disk-id 2>/dev/null)" != "$(cat "$here/ID")" ]; then
+    ldconfig
+    cp "$here/VERSION" $state/host-driver-version
+    cp "$here/ID" $state/disk-id
+  fi
+  echo "NVIDIA libraries: $(cat "$here/VERSION")"
+  # Not now: compiling would hold up the desktop, and the module in use still works.
+  [ "$(cat $state/module-id 2>/dev/null)" = "$id" ] || systemctl start --no-block desklab-module.service
+}
+
+module() {
+  local src=/usr/src/$name-$dver log old
+  log=$(mktemp)
+  if [ "$(cat $state/module-id 2>/dev/null)" = "$id" ] && modinfo virtio_gpu_nv >/dev/null 2>&1; then
+    echo "module: up to date"; return
+  fi
+  rm -rf "$src"; cp -r "$here/src" "$src"
+  cat > "$src/dkms.conf" <<X
+PACKAGE_NAME="$name"
+PACKAGE_VERSION="$dver"
+MAKE[0]="make -C \${kernel_source_dir} M=\${dkms_tree}/\${PACKAGE_NAME}/\${PACKAGE_VERSION}/build CONFIG_VIRTIO_GPU_NV=m modules"
+CLEAN="make -C \${kernel_source_dir} M=\${dkms_tree}/\${PACKAGE_NAME}/\${PACKAGE_VERSION}/build clean"
+BUILT_MODULE_NAME[0]="virtio_gpu_nv"
+DEST_MODULE_LOCATION[0]="/updates/dkms"
+AUTOINSTALL="yes"
+X
+  ! command -v restorecon >/dev/null || restorecon -RF "$src"
+  # The old one goes only once the new one is in its place.
+  { dkms build --force "$name/$dver" -k "$(uname -r)" && dkms install --force "$name/$dver" -k "$(uname -r)"; } >"$log" 2>&1 ||
+    { tail -30 "$log" >&2; echo "module: the build failed, the old one stays" >&2; exit 1; }
+  for old in $(dkms status "$name" | sed -n "s|^$name/\([^,:]*\).*|\1|p" | sort -u); do
+    [ "$old" = "$dver" ] || { dkms remove "$name/$old" --all >/dev/null 2>&1 || true; rm -rf "/usr/src/$name-$old"; }
+  done
+  modinfo virtio_gpu_nv >/dev/null || { echo "module: not found after its install" >&2; exit 1; }
+  dracut -q -f --kver "$(uname -r)" >"$log" 2>&1 || { tail -5 "$log" >&2; exit 1; }
+  mkdir -p $state
+  echo "$id" > $state/module-id
+  rm -f "$log"
+  echo "module: $(modinfo -n virtio_gpu_nv) ($(modinfo -F vermagic virtio_gpu_nv | cut -d' ' -f1))"
+}
+
+case ${1:-} in libraries|module) "$1" ;; *) echo "usage: boot libraries|module" >&2; exit 2 ;; esac

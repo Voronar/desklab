@@ -4,6 +4,7 @@ A running guest is four processes: a supervisor (`desklab _run`), the GPU backen
 the viewer. The supervisor starts them and stops the rest when QEMU exits; their pids are in
 <run dir>/state.json, which is how other commands find them. Only recorded pids are ever
 signalled. Everything a guest has at run time is in build/run/<name>/ (mode 0700).
+In safe mode there is no backend and no viewer: QEMU shows a plain display in its own window.
 """
 import contextlib
 import fcntl
@@ -20,6 +21,9 @@ import time
 import tomllib
 import zlib
 from pathlib import Path
+
+import driver
+import tools
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
@@ -131,6 +135,11 @@ class Guest:
     def running(self):
         return self.pid("qemu") is not None
 
+    @property
+    def safe(self):
+        """Started in safe mode (only meaningful while it runs)."""
+        return self.state().get("safe", False)
+
     def busy(self):
         return any(self.pid(r) for r in ("supervisor", "qemu", "backend", "viewer"))
 
@@ -165,10 +174,21 @@ class Guest:
 
     # --- start
 
-    def up(self, viewer=True, timeout=90, say=lambda *_: None):
-        for path in (QEMU, BACKEND, VIEWER):
+    def up(self, viewer=True, timeout=90, say=lambda *_: None, safe=False):
+        """Start it and wait until it answers SSH; in safe mode, where the guest may have no
+        SSH yet, only until QEMU runs."""
+        for path in (QEMU,) if safe else (QEMU, BACKEND, VIEWER):
             if not path.exists():
                 raise Error(f"missing {path.relative_to(ROOT)}: run scripts/build.sh")
+        if not safe:
+            level, text = driver.host()
+            if level == "stop":
+                raise Error(f"{text}.\n  Without acceleration it still starts: desklab up --safe {self.name}")
+            if level == "note":
+                say(f"note: {text}")
+            last, now = self.last_driver(), driver.running()
+            if last and last != now:
+                say(f"note: {self.name} last ran with NVIDIA {last}, the host now has {now}")
         RUN.mkdir(exist_ok=True, parents=True)
         with open(RUN / "up.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -184,12 +204,19 @@ class Guest:
                     raise Error(f"port {self.conf['port']} is in use by another program") from None
             self.prepare_run_dir()
             self.prepare_disk()
+            try:
+                iso = tools.iso(say)
+            except tools.Failed as e:
+                if not safe:
+                    raise Error(f"guest tools disk: {e}") from None
+                iso = tools.latest()
+                say(f"note: guest tools disk: {e}")
             tag = time.strftime("%m%d-%H%M%S")
             self.state_file.unlink(missing_ok=True)
             with self._edit_state() as s:
-                s.update(tag=tag, started=time.time())
+                s.update(tag=tag, started=time.time(), safe=safe, tools=iso and str(iso))
             args = [sys.executable, "-I", str(ROOT / "cli/main.py"), "_run", self.name]
-            args += ["--throwaway"] * self.throwaway + ["--no-viewer"] * (not viewer)
+            args += ["--throwaway"] * self.throwaway + ["--no-viewer"] * (not viewer) + ["--safe"] * safe
             with open(self.log("supervisor.log"), "w") as out:
                 p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                      start_new_session=True, cwd=ROOT)
@@ -199,9 +226,12 @@ class Guest:
         while time.monotonic() - t0 < timeout:
             if p.poll() is not None:
                 raise Error(f"{self.name} did not start:\n{self._tail('supervisor.log')}{self._tail('qemu.log')}")
-            if self.running() and self.ssh("true", timeout=5, check=False).returncode == 0:
+            if self.running() and (self._answers() if safe else
+                                   self.ssh("true", timeout=5, check=False).returncode == 0):
                 return time.monotonic() - t0
             time.sleep(0.5)
+        if safe:
+            raise Error(f"QEMU does not answer after {timeout} s; logs: {self.logs}/{tag}.*")
         raise Error(f"{self.name} runs but does not answer SSH after {timeout} s; logs: {self.logs}/{tag}.*")
 
     def _tail(self, kind, n=8):
@@ -210,7 +240,47 @@ class Guest:
         except OSError:
             return ""
 
-    def supervise(self, viewer=True):
+    def _answers(self):
+        """QEMU is past its start, window included, and serves its control connection."""
+        try:
+            self.control().close()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    # --- the guest's NVIDIA libraries, which must be of the host driver's version
+
+    def last_driver(self):
+        try:
+            return (self.home / "driver").read_text().strip()
+        except OSError:
+            return None
+
+    def driver_problem(self):
+        """Why the running guest can't use the GPU, and what to do; None if its libraries match.
+        Asks the guest, as it may have changed since the last start."""
+        p = self.ssh("cat /etc/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1",
+                     timeout=10, check=False)
+        if p.returncode:
+            return None  # no answer says nothing about its libraries
+        have, want = p.stdout.strip(), driver.running()
+        if have and not self.throwaway:
+            (self.home / "driver").write_text(have + "\n")
+        if have == want:
+            return None
+        if self.conf["nixos"]:
+            fix = ["set hostVersion and its hash in nix/guest-tools.nix",
+                   f"desklab switch {self.name} <desktop>"]
+        else:
+            fix = ["scripts/build.sh userspace", f"VM={self.name} scripts/guest-tools-install.sh"]
+        fix += [f"desklab down {self.name}", f"desklab up {self.name}"]
+        what = f"has the libraries of NVIDIA {have}, but the host runs {want}" if have else "has no guest tools"
+        return (f"{self.name} {what}, so its desktop can't use the GPU and the window may stay black. "
+                "It runs and answers SSH. To fix it:\n"
+                + "\n".join(f"  {n}. {x}" for n, x in enumerate(fix, 1))
+                + f"\n  To use it before that: desklab down {self.name}, then desklab up --safe {self.name}")
+
+    def supervise(self, viewer=True, safe=False):
         """Body of `desklab _run`: owns the processes until QEMU exits."""
         def stop(*_):
             raise SystemExit(1)
@@ -220,11 +290,23 @@ class Guest:
             (self.run / name).unlink(missing_ok=True)
         c, r = self.conf, self.run
         try:
-            backend = self._spawn("backend", [
-                BACKEND, "--socket", r / "nvgpu.sock", "--present-socket", r / "present.sock",
-                "--caps", c["caps"], "--vram-limit-mib", str(c["vram_mib"])], "backend.log",
-                env={"RUST_LOG": os.environ.get("RUST_LOG", "info")})
-            self._wait_sockets(backend, "nvgpu.sock", "present.sock")
+            if safe:
+                # Closing the window would cut the guest's power, so it does nothing. Zooming would
+                # keep the window at its first 640x480, and the guest takes its size from it.
+                gpu = ["-device", "virtio-vga", "-display",
+                       "gtk,gl=off,zoom-to-fit=off,show-cursor=on,window-close=off" if viewer else "none"]
+            else:
+                backend = self._spawn("backend", [
+                    BACKEND, "--socket", r / "nvgpu.sock", "--present-socket", r / "present.sock",
+                    "--caps", c["caps"], "--vram-limit-mib", str(c["vram_mib"])], "backend.log",
+                    env={"RUST_LOG": os.environ.get("RUST_LOG", "info")})
+                self._wait_sockets(backend, "nvgpu.sock", "present.sock")
+                gpu = ["-chardev", f"socket,id=nv,path={r}/nvgpu.sock", "-device",
+                       "vhost-user-test-device-pci,virtio-id=45,num_vqs=2,vq_size=256,config_size=4024,chardev=nv",
+                       "-display", "none"]
+            iso = self.state().get("tools")
+            cd = ["-drive", f"if=none,id=tools,file={iso},format=raw,media=cdrom,readonly=on",
+                  "-device", f"ide-cd,drive=tools,serial={tools.SERIAL}"] if iso else []
             qemu = self._spawn("qemu", [
                 QEMU, "-name", f"desklab-{self.name}",
                 "-machine", "q35,memory-backend=mem", "-accel", "kvm,honor-guest-pat=on",
@@ -232,17 +314,18 @@ class Guest:
                 "-object", f"memory-backend-memfd,id=mem,size={c['mem_gib']}G,share=on",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
                 "-drive", f"if=pflash,format=raw,file={r}/OVMF_VARS.fd",
-                "-chardev", f"socket,id=nv,path={r}/nvgpu.sock",
-                "-device", "vhost-user-test-device-pci,virtio-id=45,num_vqs=2,vq_size=256,config_size=4024,chardev=nv",
+                "-vga", "none", *gpu,
                 "-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci",
                 "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{c['port']}-:22", "-device", "virtio-net-pci,netdev=n0",
-                "-drive", f"file={self.disk},if=virtio,format=qcow2,discard=unmap",
+                "-drive", f"file={self.disk},if=virtio,format=qcow2,discard=unmap", *cd,
                 # One client each: the viewer holds qmp.sock for input, control.sock is ours.
                 "-qmp", f"unix:{r}/qmp.sock,server=on,wait=off",
                 "-qmp", f"unix:{r}/control.sock,server=on,wait=off",
-                "-serial", f"file:{self.log('serial.log')}", "-vga", "none", "-display", "none"], "qemu.log")
+                "-serial", f"file:{self.log('serial.log')}"], "qemu.log",
+                # GTK would otherwise read and write the user's desktop settings.
+                env={"GSETTINGS_BACKEND": "memory"} if safe else None)
             self._wait_sockets(qemu, "qmp.sock", "control.sock")
-            v = self.start_viewer() if viewer else None
+            v = self.start_viewer() if viewer and not safe else None
             while qemu.poll() is None:
                 if v:
                     v.poll()  # reap it when its window is closed
@@ -273,6 +356,8 @@ class Guest:
     # --- viewer
 
     def start_viewer(self, csv="viewer.csv", env=None):
+        if self.safe:
+            raise Error(f"{self.name} runs in safe mode, in QEMU's own window")
         return self._spawn("viewer", [VIEWER, self.run / "present.sock", "--qmp", self.run / "qmp.sock",
                                       "--log", self.log(csv)], "viewer.log", env)
 
@@ -308,7 +393,11 @@ class Guest:
         if not self.busy():
             return False
         if self.running() and not force:
-            self.ssh("sudo -n systemctl poweroff", timeout=10, check=False)
+            asked = self.ssh("sudo -n systemctl poweroff", timeout=10, check=False)
+            if self.safe and asked.returncode:
+                # Perhaps no SSH in it yet: press the power button instead.
+                with contextlib.suppress(OSError, ValueError, Error), self.control() as q:
+                    q.cmd("system_powerdown")
             if not self._wait_down(timeout, "qemu"):
                 raise Error(f"{self.name} did not shut down in {timeout} s; "
                             f"'desklab down --force {self.name}' cuts its power")
@@ -402,6 +491,13 @@ def host_frame(guest):
             guest.start_viewer()
 
 
+def safe_frame(guest):
+    """The picture of QEMU's plain display."""
+    with tempfile.TemporaryDirectory(dir=guest.run) as d, guest.control() as q:
+        q.cmd("screendump", filename=f"{d}/s.ppm")
+        return ppm_to_png(Path(d, "s.ppm").read_bytes())
+
+
 def screenshot(guest, path):
     """Taken by the desktop itself where it can, so it shows what the guest thinks is on screen."""
     script = SESSION + '''d=$(mktemp -d); if command -v grim >/dev/null; then grim $d/s.png;
@@ -409,7 +505,7 @@ def screenshot(guest, path):
           cosmic-screenshot --interactive=false --modal=false --notify=false -s $d;
         elif command -v spectacle >/dev/null; then spectacle -b -n -f -o $d/s.png;
         else rm -rf $d; exit 0; fi >&2 && cat $d/*.png; rm -rf $d'''
-    png = guest.ssh(script, text=False, timeout=20).stdout or host_frame(guest)
+    png = safe_frame(guest) if guest.safe else guest.ssh(script, text=False, timeout=20).stdout or host_frame(guest)
     if not png.startswith(b"\x89PNG"):
         raise Error(f"{guest.name}: no screenshot (is the desktop running?)")
     path.parent.mkdir(parents=True, exist_ok=True)

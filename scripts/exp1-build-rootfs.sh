@@ -49,7 +49,7 @@ if [ -d "$nvstage" ]; then rm -rf "$out/nvidia-stage"; fi
 "$root/build/target/release/nvgpu-userspace" --stage "$nvstage" >/dev/null
 fr mkdir -p "$stage/mnt/nvidia"
 fr cp -rL "$nvstage/." "$stage/mnt/nvidia/"
-# GBM / EGL-Wayland live outside NVIDIA's manifest on Ubuntu (see exp-findings);
+# GBM / EGL-Wayland live outside NVIDIA's manifest on Ubuntu (see docs/findings/gpu-in-a-guest.md);
 # not needed for the offscreen probe, staged anyway for later compositor tests.
 fr mkdir -p "$stage/mnt/nvidia/lib/gbm" "$stage/mnt/nvidia/share/egl/egl_external_platform.d"
 fr cp -L /usr/lib/x86_64-linux-gnu/gbm/nvidia-drm_gbm.so "$stage/mnt/nvidia/lib/gbm/"

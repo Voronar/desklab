@@ -2,7 +2,7 @@
 
 > **Closed 2026-12-23**, replaced by [desklab 0.1](2026-12-23-desklab-0.1.md). Kept as history, and for the details of the open tasks that plan refers to.
 
-How this file works: **To do** holds only open work, in order. When a task passes, it becomes one line under **Done**, and its details go to [the findings](../exp-findings.md).
+How this file works: **To do** holds only open work, in order. When a task passes, it becomes one line under **Done**, and its details go to [the findings](../findings/README.md).
 
 ## End goal
 - A maintainable tool to use instead of virt-manager or VirtualBox for experimenting with Linux desktops (COSMIC, Hyprland, niri, GNOME, KDE) on an NVIDIA host.

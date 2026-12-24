@@ -1,5 +1,7 @@
 """Unit tests of the desklab command's own logic: python3 -I -m unittest discover -s tests"""
+import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cli"))
 import checks  # noqa: E402
+import driver  # noqa: E402
+import tools  # noqa: E402
 import vm  # noqa: E402
 
 
@@ -44,6 +48,70 @@ class Guests(unittest.TestCase):
             with g._edit_state() as s:
                 s["procs"]["qemu"][1] += 1  # same pid, other start time: a reused pid
             self.assertIsNone(g.pid("qemu"))
+
+
+class Driver(unittest.TestCase):
+    def test_judge(self):
+        for version, is_open, level, words in (
+                ("595.112.07", True, "ok", "595.112.07"),
+                ("595.112.07", False, "stop", "closed"),
+                ("620.73.04", True, "note", "not tested"),
+                ("595.120.01", True, "note", "like 595.112.07"),
+                ("630.10.01", True, "note", "like 620.73.04"),
+                ("470.0.0", True, "stop", "too old"),
+                ("570.169", True, "stop", "three numbers"),
+                (None, False, "stop", "not loaded")):
+            got = driver.judge(version, is_open)
+            self.assertEqual(got[0], level, version)
+            self.assertIn(words, got[1])
+
+    def test_known_drivers_are_those_with_tables(self):
+        source = vm.ROOT / "upstream/virtio-nvgpu/driver/nvgpu_rmctrl.h"
+        if not source.exists():
+            self.skipTest("no upstream sources here")
+        rows = re.findall(r"^\tNVGPU_RMCTRL_TABLE\((\d+), (\d+), (\d+),", source.read_text(), re.M)
+        self.assertEqual([tuple(map(int, r)) for r in rows], [driver.parse(v) for v in driver.TABLES])
+        self.assertLessEqual(set(driver.TESTED), set(driver.TABLES))
+
+    def test_an_unusable_driver_stops_the_start_and_names_safe_mode(self):
+        with (mock.patch.object(driver, "host", return_value=("stop", "too old")),
+              mock.patch.object(vm.Path, "exists", return_value=True),
+              self.assertRaisesRegex(vm.Error, "too old.*\n.*up --safe pop")):
+            vm.Guest("pop").up()
+
+    def problem(self, name, answer, code=0):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(driver, "running", return_value="595.112.07"):
+            g = vm.Guest(name)
+            g.home = Path(d)
+            g.ssh = lambda *_, **__: mock.Mock(returncode=code, stdout=answer)
+            return g.driver_problem(), g.last_driver()
+
+    def test_the_guests_libraries_against_the_host(self):
+        self.assertEqual(self.problem("pop", "595.112.07\n"), (None, "595.112.07"))
+        self.assertEqual(self.problem("pop", "", 255), (None, None))
+        text, last = self.problem("pop", "595.104.02\n")
+        self.assertEqual(last, "595.104.02")
+        self.assertIn("NVIDIA 595.104.02, but the host runs 595.112.07", text)
+        self.assertIn("guest-tools-install.sh", text)
+        self.assertIn("desklab switch nixos", self.problem("nixos", "595.104.02\n")[0])
+        self.assertIn("no guest tools", self.problem("pop", "")[0])
+
+
+class Tools(unittest.TestCase):
+    def test_scripts_parse(self):
+        for name in ("install", "boot"):
+            p = subprocess.run(["bash", "-n", tools.GUEST / name], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_both_sides_use_the_same_serial(self):
+        text = (tools.GUEST / "install").read_text()
+        self.assertEqual(set(re.findall(r"QEMU_DVD-ROM_([\w-]+)", text)), {tools.SERIAL})
+
+    def test_build_leftovers_dont_count_as_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("a.c", "a.o", "a.ko", "a.mod.c", ".a.o.cmd", "Module.symvers"):
+                Path(d, n).write_text("x")
+            self.assertEqual([p.name for p in tools._files(Path(d))], ["a.c"])
 
 
 class Checks(unittest.TestCase):

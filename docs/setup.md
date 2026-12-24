@@ -9,7 +9,7 @@ scripts/check-host.sh
 ```
 
 It lists what is missing, with the `apt` command to install it. What it looks for:
-- **NVIDIA driver 595.112.07 exactly, with the open kernel modules.** The backend knows this release's interfaces, and guests get a copy of the host's NVIDIA libraries. Another release needs new tables first (`patches/virtio-nvgpu/0001-abi-tables-595.112.07.patch`).
+- **NVIDIA driver 595.112.07 with the open kernel modules.** It is the only one tested. `cli/driver.py` lists the other releases the backend has tables for; those get a note at each start, and so do unknown newer ones, which are treated like the nearest older release. Older than 535.129.03, or the closed modules, is refused.
 - Read and write access to `/dev/kvm`, `/dev/nvidia*` and `/dev/dri/renderD128`.
 - A Wayland session, 16 GiB of memory or more, and about 80 GiB of free disk for all guests.
 
@@ -87,6 +87,22 @@ The tests open no window on your desktop: the viewer runs on a private, invisibl
 The viewer's window can be resized by its edges and corners (just outside the picture), tiled and maximized; the picture is scaled and keeps its shape.
 
 `./desklab test full` without a name tests every guest in `guests/`, so name the ones you installed. Keep the host's screen on and unlocked while a guest runs: if the GPU goes to sleep, the guest can stop for good.
+
+## When the host's NVIDIA driver changes
+
+A guest needs the libraries of exactly the host's driver version. There are two ways to give it those.
+
+**From the guest tools disk** (Fedora only so far, and new). `desklab up` attaches a CD named DESKLAB with the libraries for the host's current driver. Start the guest once with `--safe`, open a terminal in that disk's folder in the guest and run `sudo bash install` (about a minute, needs the internet). From then on the guest uses the libraries straight from the disk, and a new host driver needs no step in the guest. If a newer desklab brings a newer kernel module, the guest builds it in the background and uses it from its next start.
+
+**Copied into the guest over SSH** (what the install scripts above still do). After an update, `desklab up` says that they differ and lists the steps for that guest. For a stock one:
+
+```
+scripts/build.sh userspace
+VM=fedora-gnome scripts/guest-tools-install.sh     # while it runs
+./desklab down fedora-gnome && ./desklab up fedora-gnome
+```
+
+`./desklab up --safe <guest>` starts a guest without the NVIDIA driver, unaccelerated and in QEMU's own window. Use it when the driver doesn't work or the desktop shows no picture. Closing that window does nothing; shut the guest down inside, or with `desklab down`.
 
 ## When something fails
 - `scripts/check-host.sh` again, then `scripts/sources.sh check`: is `upstream/` exactly what we patch?

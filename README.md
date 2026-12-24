@@ -12,7 +12,7 @@ virtual display output (KMS) works: Weston's desktop shows in the host window
 through guest page-flips, and the stock Pop!_OS COSMIC session runs on it with native
 fences and syncobjs in the guest (Exp 4). See
 [the plan](docs/plans/2026-12-23-desklab-0.1.md) and
-[the findings](docs/exp-findings.md).
+[the findings](docs/findings/README.md).
 
 ## Architecture
 
@@ -70,7 +70,7 @@ Additions.
 [Setup on a new computer](docs/setup.md) goes from a clone to running tests. In short:
 
 ```
-scripts/check-host.sh          # what is missing here? Needs NVIDIA driver 595.112.07 (open modules)
+scripts/check-host.sh          # what is missing here? Tested with NVIDIA driver 595.112.07 (open modules)
 scripts/build.sh               # downloads and patches the upstream projects, builds everything
 ./desklab test quick
 scripts/nixos-install.sh       # or scripts/fedora-install.sh gnome|kde
@@ -82,6 +82,7 @@ scripts/nixos-install.sh       # or scripts/fedora-install.sh gnome|kde
 ```
 ./desklab list                 # the guests and what runs
 ./desklab up pop               # start one and open its window (one at a time)
+./desklab up --safe pop        # without the NVIDIA driver or acceleration, for repairs
 ./desklab ssh pop [command]
 ./desklab shot pop             # screenshot
 ./desklab switch nixos niri    # another desktop on the NixOS guest
@@ -93,13 +94,14 @@ A tap on Right Ctrl switches whether shortcuts such as Super and Alt+Tab go to t
 Closing the window leaves the guest running; `desklab view` opens it again.
 
 **Keep the host's screen from blanking while a guest runs:** if the GPU goes to sleep, the
-guest can stop for good ([findings](docs/exp-findings.md), last sections).
+guest can stop for good ([findings](docs/findings/robustness.md)).
 
 ## Testing
 
 ```
 ./desklab test quick                  # no VM, about a second
 ./desklab test smoke [guest...]       # starts, right driver and mode, input, picture, shutdown
+./desklab test safe [guest...]        # the desktop in safe mode
 ./desklab test full [guest...]        # plus correct frames, browser, viewer restart, reboot
 ./desklab test perf [guest...]        # frame rate and latency; fills the host's screen for a while
 ```
@@ -112,7 +114,7 @@ last good run; results and logs are in `build/results/tests/`. Failures we know 
 
 - `docs/setup.md`: from a clone to running tests. `docs/building.md`: changing upstream code.
 - `docs/plans/`: the 0.1 plan with status, and the closed experiment plan.
-- `docs/exp-findings.md`: results, measurements and what each fix was for.
+- `docs/findings/`: results, measurements and what each fix was for, by topic.
 - `patches/`: local patches to the upstream projects, applied in order on the revisions
   pinned in `patches/sources`. `scripts/sources.sh check` verifies that `upstream/` is
   exactly that.
@@ -129,7 +131,10 @@ last good run; results and logs are in `build/results/tests/`. Failures we know 
 - `tools/present/`: the producer/viewer protocol (`dlp.h`), the test presenter
   (host and guest modes), and `dlp-check` (reads frames back for CRC checks).
 - `desklab`, `cli/`: the command below. `cli/vm.py` starts and stops guests, `cli/checks.py`
-  holds the tests.
+  holds the tests, `cli/driver.py` knows the NVIDIA drivers.
+- `guest-tools/`: what goes on the guest tools disk, next to NVIDIA's libraries and the module's
+  source: the installer and the part that runs at each start. `cli/tools.py` makes the disk, and
+  `desklab up` attaches it as a CD. Fedora only so far.
 - `guests/`: one small file per guest: disk, SSH port, sizes. `images`: the installer ISOs,
   with addresses and checksums.
 - `tests/`: unit tests of the command, and the list of known failures.

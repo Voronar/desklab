@@ -2,6 +2,7 @@
 
 quick  no VM: sources, unit tests, message formats
 smoke  one guest: starts, right driver and mode, input, picture, clean shutdown
+safe   one guest in safe mode: a desktop without the GPU, in QEMU's own window
 full   smoke plus frame correctness, browser, viewer restart, hidden window, guest reboot and crash
 perf   frame rate and latency, guest and host back to back (only when asked for)
 
@@ -136,10 +137,13 @@ def desktop_mode(g):
     return m[1]
 
 
+DESKTOPS = "ps -u user -o comm= | grep -iE '^(\\.?hyprland|niri|cosmic-comp|gnome-shell|kwin_wayland)' | sort -u | head -3"
+
+
 def g_desktop(g):
     g.first_mode = desktop_mode(g)
     time.sleep(3)  # panels and wallpaper
-    who = g.ssh("ps -u user -o comm= | grep -iE '^(\\.?hyprland|niri|cosmic-comp|gnome-shell|kwin_wayland)' | sort -u | head -3")
+    who = g.ssh(DESKTOPS)
     return who.stdout.strip().replace("\n", ", ") or "a desktop we don't recognise"
 
 
@@ -562,6 +566,30 @@ SMOKE = {"desktop": g_desktop, "driver": g_driver, "mode": g_mode, "input": g_in
 FULL = SMOKE | {"seq-light": g_seq_light, "seq-heavy": g_seq_heavy, "tabs": g_tabs,
                 "pointer": g_pointer, "viewer-restart": g_viewer_restart, "hidden": g_hidden, "ownership": g_ownership, "logs": g_logs,
                 "crc": g_crc, "reboot": g_reboot, "hard-reset": g_hard_reset, "ownership-end": g_ownership}
+
+
+def g_safe_desktop(g):
+    """Its desktop comes up on the plain display, and NVIDIA's driver is not in use."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 90:
+        p = g.ssh(SESSION + f'test -n "$WAYLAND_DISPLAY" && {DESKTOPS}', timeout=8, check=False)
+        if p.returncode == 0 and p.stdout.strip():
+            break
+        time.sleep(1)
+    else:
+        raise Failed("no desktop after 90 s: " + (p.stderr.strip()[-200:] or "SSH answers, no session"))
+    need(g.ssh("test -e /dev/nvidia0", check=False).returncode == 1, "/dev/nvidia0 exists in safe mode")
+    time.sleep(8)  # software rendering takes its time
+    return f"{p.stdout.strip().replace(chr(10), ', ')} after {time.monotonic() - t0:.0f} s"
+
+
+def g_safe_picture(g):
+    detail = g_picture(g)
+    need(int(detail.split("x")[0]) >= 1024, f"too small to work in: {detail}")
+    return detail
+
+
+SAFE = {"desktop": g_safe_desktop, "picture": g_safe_picture, "shutdown": g_shutdown}
 END = {"logs-end": g_logs, "shutdown": g_shutdown}
 
 
@@ -708,7 +736,7 @@ def run_quick(out):
 
 
 def run_guest(out, tier, name):
-    checks = {"smoke": SMOKE, "full": FULL, "perf": PERF}[tier] | END
+    checks = SAFE if tier == "safe" else {"smoke": SMOKE, "full": FULL, "perf": PERF}[tier] | END
     t0, rows = time.monotonic(), []
     print(f"{tier} {name}")
     g = Guest(name, throwaway=True)
@@ -719,7 +747,7 @@ def run_guest(out, tier, name):
         show(rows[-1])
         return rows[-1]["status"] not in ("fail", "known")
     try:
-        if step("start", lambda: f"SSH answers after {g.up():.0f} s"):
+        if step("start", lambda: f"{'QEMU' if tier == 'safe' else 'SSH'} answers after {g.up(safe=tier == 'safe'):.0f} s"):
             alive = True
             for check, fn in checks.items():
                 if alive:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # This turns the host's screens OFF ("no signal") for SECS seconds, and might hang the host:
 # the only run (2026-12-23) ended with the user restarting the computer. It refuses to start
-# unless HOST_MAY_CRASH=yes; see the end of docs/exp-findings.md.
+# unless HOST_MAY_CRASH=yes; see docs/findings/robustness.md.
 #
 # Does a running guest survive the host GPU going to sleep (plan task 13)?
 # Blanks the host's screens through GNOME (no lock), samples the GPU's runtime power
@@ -12,7 +12,7 @@
 #      POKE_CMD  what a poke runs in the guest (default: a desktop notification)
 # Exit 0: the VM ran throughout and the GPU slept at least once. 2: the GPU never slept.
 set -uo pipefail
-[ "${HOST_MAY_CRASH:-}" = yes ] || { echo "refusing: this turns the host's screens off and might hang the host (docs/exp-findings.md)" >&2; exit 3; }
+[ "${HOST_MAY_CRASH:-}" = yes ] || { echo "refusing: this turns the host's screens off and might hang the host (docs/findings/robustness.md)" >&2; exit 3; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 export VM=${1:-}
 vm=${1:?guest name} secs=${2:-90}

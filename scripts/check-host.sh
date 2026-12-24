@@ -51,12 +51,8 @@ command -v cargo >/dev/null || no "cargo (https://rustup.rs, or package cargo)"
 [ ${#pkgs[@]} = 0 ] || printf '\n    sudo apt install %s\n\n' "${pkgs[*]}"
 
 echo "NVIDIA driver"
-want=595.112.07 have=$(cat /sys/module/nvidia/version 2>/dev/null || echo none)
-if [ "$have" = "$want" ]; then ok "$have"; else
-  no "driver $have. It must be exactly $want: the backend knows that release's interfaces (patches/virtio-nvgpu/0001)"; fi
-if [ "$have" != none ]; then
-  grep -q "Open Kernel Module" /proc/driver/nvidia/version 2>/dev/null && ok "open kernel modules" || no "NVIDIA's open kernel modules (tested only with them)"
-fi
+read -r level text < <(python3 -I "$root/cli/driver.py")
+case $level in ok) ok "$text" ;; note) warn "$text" ;; *) no "${text:-could not run cli/driver.py}" ;; esac
 ls /usr/share/egl/egl_external_platform.d/*nvidia* >/dev/null 2>&1 && ok "EGL platform files" ||
   no "/usr/share/egl/egl_external_platform.d has no NVIDIA files (part of the driver's packages)"
 

@@ -16,8 +16,9 @@ stage=${STAGE:-$root/build/exp4/nvidia-stage}
 gssh=$root/scripts/gssh
 ver=$(ls "$stage/lib" | sed -n 's/^libnvidia-glcore\.so\.//p')
 [ -n "$ver" ] || { echo "no NVIDIA userspace in $stage" >&2; exit 1; }
-[ "$ver" = 595.112.07 ] || [ -n "${FORCE:-}" ] || {
-  echo "tested only with the host driver 595.112.07, this is $ver (FORCE=1 to try)" >&2; exit 1; }
+host=$(cat /sys/module/nvidia/version 2>/dev/null || echo none)
+[ "$ver" = "$host" ] || {
+  echo "$stage has the libraries of NVIDIA $ver, but the host runs $host: run scripts/build.sh userspace" >&2; exit 1; }
 $gssh 'sudo -n true' 2>/dev/null || {
   echo "the guest user needs passwordless sudo (in the guest:" >&2
   echo "  echo 'user ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/90-desklab)" >&2
