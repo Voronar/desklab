@@ -66,6 +66,23 @@ Done as a person would, with a pointer and keys alone, in the manager on a hidde
 - **Nix package:** QEMU is built without its own processor emulation (TCG), which we never use. Everything in the Nix store is read-only, and so were the copies of the UEFI settings made from it; QEMU then didn't start. Fixed; a copy of the NixOS guest starts from the package in 13 s and gives a screenshot, while a guest of the repository's desklab runs beside it.
 - **The Nix shell** builds everything in about 4 minutes from an empty copy, with nothing from `apt`. Programs for guests are linked with `zig cc` for glibc 2.34 and the standard loader; they ran in Debian 12 and Fedora 45 containers. NixOS and Fedora GNOME pass the smoke test with these builds.
 
+## The GPU part on its own (2026-12-30)
+What makes the GPU work in a guest moved out of the service into `gpu/`, with a command for other VM managers ([how to use it](../gpu.md)).
+- **desklab behaves as before:** `test full` passes on all four guests (14 minutes), with the module unchanged, so guests rebuild nothing. After the last fixes below, `test quick` and `test smoke` on all four.
+- **Without the service:** `examples/gpu-vm.py` had NixOS's first accelerated picture 7 s after its start.
+- **Two VMs at once:** NixOS from the repository's build and Fedora KDE from the unpacked `desklab-gpu` tarball.
+- **In BoxCraft** (2820eb9, local branch in `build/boxcraft/repo`, patch beside it): a display choice "NVIDIA GPU" started a copy of the Fedora GNOME guest, with the first picture after 16-17 s in our window and a clean shutdown. It took one new file and some 60 changed lines. Using it from another program showed four things that desklab had hidden, all fixed on our side but the second:
+  - The backend cleaned up when QEMU had gone and then waited for ever; desklab's supervisor always stopped it. It ends its process now (patch 0020).
+  - A machine's folder there is too deep for a Unix socket's 107 bytes, so the sockets belong in `$XDG_RUNTIME_DIR`.
+  - Our QEMU came without the keyboard tables that VNC needs.
+  - If the manager killed `desklab-gpu`, the backend stayed. It goes along now.
+- **Status without logs:** the backend writes JSON lines to a descriptor that it inherits. A socket would have needed an accept loop inside its sandbox, and the reader wouldn't notice as easily that the backend is gone.
+- **From a review of the interface,** both fixed:
+  - `ended` claimed that QEMU had ended, but came after a SIGTERM to `run` too. It has a `reason` now, `disconnected` or `stopped`, and speaks only of `run`. With a real guest, QEMU ran on after `run` was stopped; `examples/gpu-vm.py` had cut its power there.
+  - `disk` gave the path of a disk in the cache, which the next one made could remove before QEMU opened it. It writes a copy to `--output FILE` instead (546 MB in 0.3 s). `run` was never affected, as it holds its disk.
+- **Packages:** `desklab-gpu` (7 MB) and `desklab` (15 MB), which needs it, install and go away cleanly on Ubuntu 24.04 and 26.04. The Nix packages build, and `check` runs from there.
+- **Open, older than this:** where systemd doesn't start the service, `desklab list 2>&1 | head` waits for ever, as the service that `desklab` starts keeps the caller's error output open.
+
 ## All guests, all checks (2026-12-30)
 - `desklab test full` passes on Fedora GNOME, Fedora KDE, NixOS and Pop in one run of 14 minutes, on the private screen; `test safe` on all four in 2 minutes. No known failure showed up. Driver 595.112.07, module `f355e429536b`.
 - An earlier run that day failed 7 checks per guest with "no NVIDIA device". That was the test runner: `dlp-check` on the host used the newly installed libraries, which don't fit the loaded driver. It gets the matching ones now, as the private screen did already.

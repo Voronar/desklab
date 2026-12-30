@@ -40,17 +40,16 @@ while not os.path.exists(run + "/crash"): time.sleep(0.05)
 sys.exit("it broke")
 "#;
 const BACKEND: &str = r#"#!/usr/bin/python3 -I
-import socket, sys, time
-import os
-keep = []
+import os, socket, sys, time
+keep, status = [], int(sys.argv[sys.argv.index("--status-fd") + 1])
 for a in sys.argv:
     if a.endswith(".sock"): s = socket.socket(socket.AF_UNIX); s.bind(a); keep.append(s); run = os.path.dirname(a)
 said = 0
 while True:
     time.sleep(0.02)
-    # What a test wants in its log.
+    # What a test wants it to report.
     if os.path.exists(run + "/say"):
-        t = open(run + "/say").read(); print(t[said:], end="", flush=True); said = len(t)
+        t = open(run + "/say").read(); os.write(status, t[said:].encode()); said = len(t)
 "#;
 
 /// Takes as long as the file `slow` is there, and fails with `offline`.
@@ -85,11 +84,11 @@ impl Setup {
         }
         let paths = desklab_api::paths::Paths::repository(&root, &root.join("build"));
         let mut cfg = Config::new(paths, Path::new(env!("CARGO_BIN_EXE_desklab-service")));
-        (cfg.driver_version, cfg.driver_info) = (root.join("driver"), root.join("info"));
+        (cfg.paths.gpu.driver_version, cfg.paths.gpu.driver_info) = (root.join("driver"), root.join("info"));
         cfg.stop_patience = Duration::from_secs(1);
         cfg.libraries_patience = Duration::from_millis(500); // two looks at the log
-        fs::write(&cfg.driver_version, "595.112.07\n").unwrap();
-        fs::write(&cfg.driver_info, "NVIDIA UNIX Open Kernel Module").unwrap();
+        fs::write(&cfg.gpu.driver_version, "595.112.07\n").unwrap();
+        fs::write(&cfg.gpu.driver_info, "NVIDIA UNIX Open Kernel Module").unwrap();
         fs::write(root.join("nix/guest-tools.nix"), "").unwrap();
         fs::write(root.join("guest-tools/install"), "").unwrap();
         fs::write(root.join("upstream/virtio-nvgpu/driver/a.c"), "").unwrap();
@@ -99,12 +98,12 @@ impl Setup {
             fs::write(root.join(format!("guests/{g}.toml")), format!("disk = \"{g}.qcow2\"\nbase = \"base\"\nport = {port}\n")).unwrap();
             fs::write(root.join(format!("build/run/{g}/OVMF_VARS.fd")), "").unwrap();
         }
-        program(cfg.qemu(), QEMU);
-        program(cfg.backend(), BACKEND);
+        program(&cfg.gpu.qemu, QEMU);
+        program(&cfg.gpu.backend, BACKEND);
         // The real one (package qemu-utils), as what it does to disks matters.
-        program(cfg.qemu_img(), "#!/bin/sh\nexec qemu-img \"$@\"\n");
-        program(cfg.viewer(), "#!/bin/sh\nenv > \"$(dirname \"$1\")/viewer-env\"\nexec sleep 1000\n");
-        program(cfg.frame(), "#!/bin/sh\n[ \"$2\" = glance ] && printf 'P6\\n1 1\\n255\\nabc' > \"$3\"\n");
+        program(&cfg.gpu.qemu_img, "#!/bin/sh\nexec qemu-img \"$@\"\n");
+        program(&cfg.gpu.viewer, "#!/bin/sh\nenv > \"$(dirname \"$1\")/viewer-env\"\nexec sleep 1000\n");
+        program(&cfg.gpu.frame, "#!/bin/sh\n[ \"$2\" = glance ] && printf 'P6\\n1 1\\n255\\nabc' > \"$3\"\n");
         let s = Setup { cfg };
         s.qemu_img(&["create", "-q", "-f", "qcow2", "base", "1G"]);
         s.serve();
@@ -167,7 +166,7 @@ impl Setup {
     }
 
     fn qemu_img(&self, args: &[&str]) -> String {
-        let out = std::process::Command::new(self.cfg.qemu_img()).args(args).current_dir(&self.cfg.disks).output().unwrap();
+        let out = std::process::Command::new(&self.cfg.gpu.qemu_img).args(args).current_dir(&self.cfg.disks).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into()
     }
@@ -282,7 +281,7 @@ fn a_long_download() {
     s.until("a", State::Off);
     // Without a network: the next release can't start, and says why.
     fs::write(s.root().join("scripts/offline"), "").unwrap();
-    fs::write(&s.cfg.driver_version, "595.120.01").unwrap();
+    fs::write(&s.cfg.gpu.driver_version, "595.120.01").unwrap();
     s.call("POST", "vms/a/start", "");
     let p = s.until("a", State::Off).problem.expect("a problem");
     assert!(p.code == Code::ToolsDiskFailed && p.message.contains("no network") && p.actions.contains(&Action::StartSafe), "{p:?}");
@@ -390,7 +389,7 @@ fn a_lost_backend_is_told() {
 #[test]
 fn an_unsupported_driver_leaves_safe_mode() {
     let s = Setup::new("safe");
-    fs::write(&s.cfg.driver_version, "470.256.02").unwrap();
+    fs::write(&s.cfg.gpu.driver_version, "470.256.02").unwrap();
     let host: Host = serde_json::from_str(&s.call("GET", "host", "").1).unwrap();
     assert!(!host.ready);
     let (code, text) = s.call("POST", "vms/a/start", "");
@@ -466,7 +465,7 @@ fn the_shared_client() {
             }
             desklab_api::Event::Vm(v) if v.name == "a" => {
                 seen.push(v.state);
-                return v.state != State::Running;
+                return v.state != State::Running && v.problem.is_none();
             }
             _ => {}
         }
@@ -547,12 +546,12 @@ fn what_the_guest_has() {
     };
     assert_eq!(s.start("a", "{}").guest.map(|g| g.module), Some(false));
     let say = |t: &str| write!(fs::File::options().create(true).append(true).open(s.file("a/say")).unwrap(), "{t}").unwrap();
-    say("[x INFO  device::nvidia::files] GET_PROC_FI");
+    say(r#"{"event":"module","proto"#);
     std::thread::sleep(Duration::from_millis(400));
     saw((false, false)); // half a line
-    say("LES: 13 file(s)\n");
+    say("col\":1,\"ours\":1}\n{\"event\":\"news\"}\nnonsense\n");
     saw((true, false));
-    say("[x INFO  device::present] present: exported owner 3 host handle 2 as buffer 0: 1920x1080\n");
+    say("{\"event\":\"first_frame\"}\n");
     saw((true, true));
     s.call("POST", "vms/a/stop", "");
     assert_eq!(s.until("a", State::Off).guest, None);
@@ -570,12 +569,14 @@ fn what_the_guest_has() {
         let g = v.guest.unwrap();
         (v.problem.map(|p| p.code), g.protocol, g.libraries.unwrap_or_default())
     };
-    let (p, l) = ("[x INFO  device::nvidia] guest driver: protocol ", "[x INFO  device::nvidia::ioctl] guest libraries: NVIDIA ");
-    assert_eq!(problem(&format!("{p}1, ours is 1\n{l}595.112.07\n")), (None, Some(1), "595.112.07".into()));
-    assert_eq!(problem(&format!("{p}1, ours is 2\n")), (Some(Code::ProtocolMismatch), Some(1), "".into()));
-    assert_eq!(problem(&format!("{l}595.104.02\n")), (Some(Code::LibrariesMismatch), None, "595.104.02".into()));
-    assert_eq!(problem(&format!("{l}595.104.02\n{l}595.112.07\n")), (None, None, "595.112.07".into()));
-    assert_eq!(problem(&format!("{l}595.112.07\n{l}580.178.04\n")), (None, None, "595.112.07".into()));
+    let p = |theirs, ours| format!("{{\"event\":\"module\",\"protocol\":{theirs},\"ours\":{ours}}}\n");
+    let l = |v: &str| format!("{{\"event\":\"libraries\",\"version\":\"{v}\"}}\n");
+    let (host, older) = (l("595.112.07"), l("595.104.02"));
+    assert_eq!(problem(&(p(1, 1) + &host)), (None, Some(1), "595.112.07".into()));
+    assert_eq!(problem(&p(1, 2)), (Some(Code::ProtocolMismatch), Some(1), "".into()));
+    assert_eq!(problem(&older), (Some(Code::LibrariesMismatch), None, "595.104.02".into()));
+    assert_eq!(problem(&(older.clone() + &host)), (None, None, "595.112.07".into()));
+    assert_eq!(problem(&(host + &l("580.178.04"))), (None, None, "595.112.07".into()));
     // From the start again, and nothing in safe mode.
     s.start("a", "{}");
     saw((false, false));

@@ -1,6 +1,6 @@
 # NVIDIA releases that the backend and the guest module have tables of their own for, oldest
 # first. Another release gets the nearest older one's. "tested": the full tests passed on it,
-# with all guests. Read by service/src/driver.rs and cli/driver.py; docs/driver-versions.md
+# with all guests. Read by gpu/src/driver.rs and cli/driver.py; docs/driver-versions.md
 # says how to add one.
 535.129.03
 580.178.04

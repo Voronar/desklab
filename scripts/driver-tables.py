@@ -439,8 +439,8 @@ def tables(version, apply):
         say(f"\nupstream/virtio-nvgpu: {len(changed)} files written")
     say("\nLeft to do, as docs/driver-versions.md says from step 4 on:\n"
         "  - save the patch as the last one in patches/virtio-nvgpu/; scripts/sources.sh check must pass\n"
-        f"  - add {version} to service/drivers.txt, in ascending order\n"
-        f"  - tests/test_cli.py and the tests in service/src/driver.rs, where a made-up version is now nearest to {version}")
+        f"  - add {version} to gpu/drivers.txt, in ascending order\n"
+        f"  - tests/test_cli.py and the tests in gpu/src/driver.rs, where a made-up version is now nearest to {version}")
     return 0
 
 

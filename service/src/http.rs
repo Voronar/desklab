@@ -1,9 +1,10 @@
 //! The API of docs/api.md: HTTP and JSON on a Unix socket.
 use crate::config::Config;
 use crate::vm::{self, Guest};
-use crate::tools::{self, Progress};
-use crate::{driver, sys};
-use desklab_api::{Change, Code, Create, ErrorBody, Event, Host, Level, Problem, Start, State, Stop, Vm, Window};
+use crate::sys;
+use desklab_gpu::disk::{self, Progress};
+use desklab_gpu::driver::{self, Reason};
+use desklab_api::{Action, Change, Code, Create, ErrorBody, Event, Host, Level, Problem, Start, State, Stop, Vm, Window};
 use http_body_util::{channel::Channel, combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{header, Method, Request, Response, StatusCode};
@@ -75,13 +76,17 @@ impl Service {
     fn touch(&self) { self.changed.send_modify(|n| *n += 1) }
 
     fn host(&self) -> (Host, Option<Problem>) {
-        let driver_version = self.cfg.driver();
-        let open = std::fs::read_to_string(&self.cfg.driver_info).is_ok_and(|t| t.contains("Open Kernel Module"));
-        let (driver, problem) = driver::judge(driver_version.as_deref(), open);
+        let driver = driver::host(&self.cfg.gpu);
+        let problem = driver.reason.map(|r| Problem::new(match r {
+            Reason::Missing => Code::DriverMissing,
+            Reason::ClosedModules => Code::DriverClosedModules,
+            Reason::Unsupported | Reason::Unknown => Code::DriverUnsupported,
+        }, driver.message.clone()).offer(&[Action::StartSafe]));
         let kvm = std::fs::File::options().read(true).write(true).open("/dev/kvm").is_ok();
+        let libraries = driver.version.as_ref().is_some_and(|v| disk::libraries(&self.cfg.gpu, v).exists());
         let host = Host { ready: kvm && driver.level != Level::Stop, max_running: 1, driver, kvm, cpus: sys::cpus(), memory_mib: sys::memory_mib(),
                           disk_free_gib: sys::free_gib(&self.cfg.disks),
-                          libraries: driver_version.as_ref().is_some_and(|v| tools::libraries(&self.cfg, v).exists()) };
+                          libraries };
         (host, problem)
     }
 
@@ -154,7 +159,7 @@ impl Service {
         }
         if state == State::Starting && !req.force {
             return Err((StatusCode::CONFLICT, Problem::new(Code::Invalid, format!("{name} is still starting"))
-                .offer(&[desklab_api::Action::StopForce])));
+                .offer(&[Action::StopForce])));
         }
         if state == State::Stopping && !req.force {
             return self.vm(name).map_err(status); // as asked already

@@ -1,12 +1,12 @@
 """Which NVIDIA drivers a guest can use, for scripts that run before anything is built:
 `python3 -I cli/driver.py` checks this computer's (scripts/check-host.sh does). The service has
-the same rules in service/src/driver.rs."""
+the same rules in gpu/src/driver.rs."""
 import re
 import sys
 from pathlib import Path
 
 # The list that the service has built in: (release, tested) with tables of their own.
-_LIST = Path(__file__).resolve().parent.parent / "service/drivers.txt"
+_LIST = Path(__file__).resolve().parent.parent / "gpu/drivers.txt"
 _ROWS = [x.split() for x in _LIST.read_text().splitlines() if x.strip() and not x.startswith("#")]
 TABLES = tuple(r[0] for r in _ROWS)
 TESTED = tuple(r[0] for r in _ROWS if r[1:] == ["tested"])
@@ -43,7 +43,7 @@ def judge(version, open_modules):
     if v < parse(TABLES[0]):
         return "stop", f"NVIDIA driver {version} is too old; the oldest that can work is {TABLES[0]}"
     if not open_modules:
-        return "stop", f"NVIDIA driver {version} runs with the closed kernel modules; desklab needs the open ones"
+        return "stop", f"NVIDIA driver {version} runs with the closed kernel modules; the open ones are needed"
     if version in TESTED:
         return "ok", f"NVIDIA driver {version}, open kernel modules"
     if version in TABLES:

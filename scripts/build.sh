@@ -7,6 +7,7 @@
 #     qemu       build/qemu/qemu-system-x86_64
 #     backend    build/target/release/vhost-user-nvgpu, nvgpu-userspace
 #     viewer     build/target-viewer/release/desklab-viewer
+#     gpu        build/target-gpu/release/desklab-gpu, the GPU part for other VM managers
 #     service    build/target-service/release/desklab-service, desklab
 #     manager    build/target-manager/release/desklab-manager (minutes the first time)
 #     tools      the C test tools, in build/exp2 and build/exp4
@@ -86,6 +87,8 @@ backend() {
 
 viewer() { cargo build -q --locked --release --manifest-path "$root/viewer/Cargo.toml" --target-dir "$o/target-viewer"; }
 
+gpu() { cargo build -q --locked --release --manifest-path "$root/gpu/Cargo.toml" --target-dir "$o/target-gpu"; }
+
 service() { cargo build -q --locked --release --workspace --manifest-path "$root/service/Cargo.toml" --target-dir "$o/target-service"; }
 
 # It loads the graphics libraries when it starts. $ORIGIN is the program's own folder.
@@ -140,9 +143,9 @@ userspace() {
   python3 -I "$root/scripts/nvidia-userspace.py" stage "$ver" "$b/exp4/nvidia-stage"
 }
 
-[ $# -gt 0 ] || set -- key sources qemu backend viewer service manager tools userspace
+[ $# -gt 0 ] || set -- key sources qemu backend viewer gpu service manager tools userspace
 for part in "$@"; do
-  case $part in key|sources|qemu|backend|viewer|service|manager|tools|userspace) ;; *) echo "unknown part: $part" >&2; exit 2 ;; esac
+  case $part in key|sources|qemu|backend|viewer|gpu|service|manager|tools|userspace) ;; *) echo "unknown part: $part" >&2; exit 2 ;; esac
 done
 for part in "$@"; do
   t=$SECONDS; echo "== $part"; $part; echo "== $part: $((SECONDS - t)) s"

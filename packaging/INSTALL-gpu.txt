@@ -1,0 +1,9 @@
+desklab-gpu: this computer's NVIDIA GPU for QEMU guests, for programs that manage virtual machines
+
+You need: Linux on x86-64 with glibc 2.39 or newer, the NVIDIA driver with the open kernel
+modules (535.129.03 or newer), KVM, a Wayland desktop, python3 and xorriso.
+
+This folder can be anywhere. bin/desklab-gpu check says whether it works here.
+share/doc/desklab-gpu/gpu.md describes the command, and gpu-vm.py beside it is a small VM
+manager in one script. NVIDIA's libraries for the guests are downloaded from NVIDIA at the first
+start, into ~/.cache/desklab-gpu.

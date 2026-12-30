@@ -78,7 +78,7 @@ class Tools(unittest.TestCase):
 
     def test_both_sides_use_the_same_serial(self):
         text = (INSTALLER / "install").read_text()
-        self.assertEqual(set(re.findall(r"QEMU_DVD-ROM_([\w-]+)", text)), {re.search(r'SERIAL: &str = "([^"]+)"', (guest.ROOT / "service/src/tools.rs").read_text())[1]})
+        self.assertEqual(set(re.findall(r"QEMU_DVD-ROM_([\w-]+)", text)), {re.search(r'SERIAL: &str = "([^"]+)"', (guest.ROOT / "gpu/src/qemu.rs").read_text())[1]})
 
     def test_the_distros_driver_packages_are_recognised(self):
         pattern = re.search(r"grep -E '(\^\(lib\)\?nvidia[^']+)'", (INSTALLER / "install").read_text())[1]

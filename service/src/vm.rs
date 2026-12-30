@@ -3,8 +3,10 @@
 //! What runs is recorded in <run dir>/state.json. Only recorded processes are ever signalled.
 use crate::config::Config;
 use crate::sys::{self, Proc};
-use crate::tools::{self, Progress};
+use crate::tools;
 use desklab_api::{is_session_env, Action, Code, Disk, Problem, Settings, Setup, Start, State, Vm, Window};
+use desklab_gpu::backend::Sockets;
+use desklab_gpu::disk::{self, Progress};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -14,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const SOCKETS: [&str; 5] = ["nvgpu.sock", "present.sock", "qmp.sock", "control.sock", "agent.sock"];
+/// QEMU's; those of the GPU are in desklab_gpu::backend.
+pub const SOCKETS: [&str; 3] = ["qmp.sock", "control.sock", "agent.sock"];
 
 type Result<T> = std::result::Result<T, Problem>;
 
@@ -41,7 +44,7 @@ pub struct Conf {
 impl Default for Conf {
     fn default() -> Self {
         Conf { disk: String::new(), base: None, port: 0, cpus: 8, mem_gib: 8, vram_mib: 6144,
-               caps: "graphics,video,utility".into(), iso: None, setup: None }
+               caps: desklab_gpu::backend::CAPS.into(), iso: None, setup: None }
     }
 }
 
@@ -259,7 +262,7 @@ impl Guest {
     }
 
     fn overlay(&self, on: &Path, disk: &Path) -> Result<()> {
-        let out = Command::new(self.cfg.qemu_img()).args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+        let out = Command::new(&self.cfg.gpu.qemu_img).args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
             .arg(on).arg(disk).stdin(Stdio::null()).output().map_err(failed("qemu-img"))?;
         if out.status.success() { return Ok(()); }
         Err(Problem::new(Code::StartFailed, format!("could not make {}: {}", disk.display(),
@@ -284,14 +287,15 @@ impl Guest {
     pub fn start(&self, how: &Start, progress: &Progress) -> Result<()> {
         let Start { safe, window, .. } = *how;
         self.prepare_run_dir().map_err(failed("run folder"))?;
-        // First, as it can take minutes, and others wait for the lock.
+        // First, as it can take minutes, and others wait for the lock. Nobody removes the disk
+        // before we return, and by then the supervisor holds it.
         let tools = tools::for_start(&self.cfg, safe, progress)?;
         let supervisor = {
             let _lock = sys::lock(&self.cfg.run.join("up.lock")).map_err(failed("lock"))?;
             if let Some(other) = active(&self.cfg) {
                 return Err(other_running(&other));
             }
-            for p in [self.cfg.qemu(), self.cfg.backend(), self.cfg.viewer()].iter().take(if safe { 1 } else { 3 }) {
+            for p in [&self.cfg.gpu.qemu, &self.cfg.gpu.backend, &self.cfg.gpu.viewer].iter().take(if safe { 1 } else { 3 }) {
                 if !p.exists() {
                     let fix = if self.cfg.root.is_some() { "run scripts/build.sh" } else { "install desklab again" };
                     return Err(Problem::new(Code::StartFailed, format!("{} is missing: {fix}", p.display())));
@@ -315,10 +319,10 @@ impl Guest {
             let tag = sys::local_time("%m%d-%H%M%S");
             let _ = fs::remove_file(self.run.join("control.sock")); // it means "running"
             self.edit(|r| {
-                *r = Record { tag: tag.clone(), started: now(), safe, window, tools: tools.map(|t| t.display().to_string()), ..Record::default() };
+                *r = Record { tag: tag.clone(), started: now(), safe, window, tools: tools.as_ref().map(|t| t.path.display().to_string()), ..Record::default() };
             }).map_err(failed("state file"))?;
             let mut cmd = Command::new(&self.cfg.exe);
-            cmd.args(["_run", &self.name]).env("DESKLAB_DRIVER_VERSION", &self.cfg.driver_version)
+            cmd.args(["_run", &self.name]).env("DESKLAB_DRIVER_VERSION", &self.cfg.gpu.driver_version)
                 .env("DESKLAB_LIBRARIES_PATIENCE_MS", self.cfg.libraries_patience.as_millis().to_string()).current_dir("/");
             if let Some(r) = &self.cfg.root { cmd.env("DESKLAB_ROOT", r); }
             on_desktop(&mut cmd, &how.env);
@@ -372,21 +376,21 @@ impl Guest {
             sys::qmp(&self.run.join("control.sock"), "screendump", json!({"filename": file})).map_err(|e| fail(e.to_string()))
         } else {
             let take = |libraries: Option<PathBuf>| {
-                let mut c = Command::new(self.cfg.frame());
-                c.arg(self.run.join("present.sock")).arg("glance").arg(&file).stdin(Stdio::null());
+                let mut c = Command::new(&self.cfg.gpu.frame);
+                c.arg(self.sockets().present).arg("glance").arg(&file).stdin(Stdio::null());
                 if let Some(l) = libraries {
                     // Before what is there: the Nix package's wrapper has other libraries in it.
                     let mut path = l.join("lib").into_os_string();
                     if let Some(p) = std::env::var_os("LD_LIBRARY_PATH") { path.push(":"); path.push(p); }
                     c.env("LD_LIBRARY_PATH", path).env("VK_DRIVER_FILES", l.join("share/vulkan/icd.d/nvidia_icd.json"));
                 }
-                c.output().map_err(|e| fail(format!("{}: {e}", self.cfg.frame().display())))
+                c.output().map_err(|e| fail(format!("{}: {e}", self.cfg.gpu.frame.display())))
                     .and_then(|o| if o.status.success() { Ok(()) } else { Err(fail(String::from_utf8_lossy(&o.stderr).into())) })
             };
             // From a driver update to the next restart of the computer, the installed libraries
             // don't fit the driver that runs. The guest's do.
             take(None).or_else(|p| {
-                let l = self.cfg.driver().map(|v| tools::libraries(&self.cfg, &v)).filter(|l| l.is_dir());
+                let l = self.cfg.driver().map(|v| disk::libraries(&self.cfg.gpu, &v)).filter(|l| l.is_dir());
                 l.map_or(Err(p), |l| take(Some(l)))
             })
         };
@@ -396,9 +400,11 @@ impl Guest {
         ppm.ok().and_then(|p| sys::ppm_to_png(&p)).ok_or_else(|| fail("it can't be read".into()))
     }
 
+    pub fn sockets(&self) -> Sockets { Sockets::in_folder(&self.run) }
+
     pub fn viewer_command(&self, tag: &str, frame_log: &str) -> Command {
-        let mut c = Command::new(self.cfg.viewer());
-        c.arg(self.run.join("present.sock")).arg("--title").arg(&self.name)
+        let mut c = Command::new(&self.cfg.gpu.viewer);
+        c.arg(self.sockets().present).arg("--title").arg(&self.name).arg("--window-title").arg(format!("{} - desklab", self.name))
             .arg("--qmp").arg(self.run.join("qmp.sock")).arg("--agent").arg(self.run.join("agent.sock"))
             .arg("--log").arg(self.log(tag, &format!("{frame_log}.csv")));
         c
@@ -540,7 +546,7 @@ pub fn create(cfg: &Config, c: &desklab_api::Create) -> Result<Guest> {
 fn base_name(name: &str) -> String { format!("{name}-base.qcow2") }
 
 fn qemu_img(cfg: &Config, args: &[&str], files: &[&Path], more: &[&str]) -> Result<()> {
-    let out = Command::new(cfg.qemu_img()).args(args).args(files).args(more).stdin(Stdio::null()).output().map_err(internal("qemu-img"))?;
+    let out = Command::new(&cfg.gpu.qemu_img).args(args).args(files).args(more).stdin(Stdio::null()).output().map_err(internal("qemu-img"))?;
     if out.status.success() { return Ok(()); }
     Err(Problem::new(Code::Internal, format!("qemu-img {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())))
 }

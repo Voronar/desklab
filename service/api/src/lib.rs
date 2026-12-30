@@ -4,6 +4,8 @@
 pub mod client;
 pub mod paths;
 
+/// These are the GPU part's own; what changes there changes the API too.
+pub use desklab_gpu::{driver::{Driver, Level}, status::Guest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -76,20 +78,6 @@ pub struct Disk {
     pub used_gib: f64,
     /// When the state to go back to was made.
     pub checkpoint: Option<String>,
-}
-
-/// Since the VM was started; a restart inside the guest doesn't clear it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Guest {
-    /// The guest tools' kernel module has connected.
-    #[serde(default)]
-    pub module: bool,
-    /// The version of the messages between that module and the backend.
-    #[serde(default)]
-    pub protocol: Option<u32>,
-    /// The release of NVIDIA's libraries that programs there use: the host's as soon as one does.
-    pub libraries: Option<String>,
-    pub first_frame: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,23 +162,6 @@ pub struct Host {
     /// NVIDIA's libraries for this driver are here. If not, the next start downloads them.
     #[serde(default)]
     pub libraries: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Driver {
-    pub version: Option<String>,
-    pub level: Level,
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Level {
-    Ok,
-    /// Untested; it may work.
-    Note,
-    /// Only safe mode works.
-    Stop,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

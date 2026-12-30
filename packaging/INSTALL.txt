@@ -9,6 +9,8 @@ bin/desklab. For the menu entry and a command that is found, copy it into ~/.loc
 
   cp -r bin lib share ~/.local/
 
+lib/desklab-gpu is the GPU part, which other VM managers can use too; desklab needs it beside lib/desklab.
+
 The unit files in lib/systemd are for the .deb; the programs work without them.
-To remove it, delete lib/desklab and share/desklab there. Your virtual machines are in
+To remove it, delete lib/desklab, lib/desklab-gpu, share/desklab and share/desklab-gpu there. Your virtual machines are in
 ~/.local/share/desklab.

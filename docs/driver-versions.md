@@ -4,7 +4,7 @@ How desklab learns a new release of NVIDIA's driver, and how that reaches the gu
 
 Struct sizes, field offsets and command numbers change between releases. The backend and the guest module therefore have a table per release. They use the one for the host's release, or else the nearest older one: a guest then usually works, but calls that only the newer release has are refused. The backend doesn't start on a release older than all tables.
 
-**Not tested yet:** a real change of the host's driver. Only 595.112.07 has run. Other versions were imitated by editing the version in a throwaway guest and by changing the disk's contents. The releases with tables of their own are in `service/drivers.txt`; that is the only list.
+**Not tested yet:** a real change of the host's driver. Only 595.112.07 has run. Other versions were imitated by editing the version in a throwaway guest and by changing the disk's contents. The releases with tables of their own are in `gpu/drivers.txt`; that is the only list.
 
 ## If you only update the host's driver
 
@@ -41,7 +41,7 @@ If something doesn't fit, it says what to do and leaves `upstream/` alone. Witho
 
 ### 2. Tell desklab about it
 
-Add the release to `service/drivers.txt`, in ascending order. Some tests name the nearest older release for a made-up version, and a new table can change that answer: `tests/test_cli.py` and the tests in `service/src/driver.rs`. Then:
+Add the release to `gpu/drivers.txt`, in ascending order. Some tests name the nearest older release for a made-up version, and a new table can change that answer: `tests/test_cli.py` and the tests in `gpu/src/driver.rs`. Then:
 
 ```
 scripts/build.sh backend service
@@ -55,7 +55,7 @@ cargo test --workspace --manifest-path service/Cargo.toml --target-dir build/tar
 ./desklab test full
 ```
 
-Shut down running guests first. Without names, `test full` takes every guest in `guests/`, so all must be installed. It updates the module in the real guests first, then tests throwaway copies. Only when the full tests pass on all guests, add `tested` behind the release in `service/drivers.txt`.
+Shut down running guests first. Without names, `test full` takes every guest in `guests/`, so all must be installed. It updates the module in the real guests first, then tests throwaway copies. Only when the full tests pass on all guests, add `tested` behind the release in `gpu/drivers.txt`.
 
 **In the first guest on 620.73.04 or newer,** look for "unhandled nvidia-drm ioctl" in the guest's kernel log. That release has two new commands (`SEMSURF_EXPORT_TO_SYNCOBJ_POINT`, `SYNCOBJ_GET_SYNCFD`), which our module refuses; whether NVIDIA's libraries need them isn't known.
 

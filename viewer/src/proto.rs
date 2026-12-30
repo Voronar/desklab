@@ -116,6 +116,8 @@ pub struct Cursor {
 
 #[derive(Debug)]
 pub enum Msg {
+    /// From a newer producer; the version would differ if we had to know it.
+    Unknown,
     Cursor(Cursor),
     Import(Import),
     Present(Present),
@@ -191,7 +193,7 @@ pub fn parse(b: &[u8]) -> Result<Msg, String> {
             need(16)?;
             Ok(Msg::Destroy(u32_at(b, 8)))
         }
-        _ => Err(format!("unknown message type {ty:#x}")),
+        _ => Ok(Msg::Unknown),
     }
 }
 

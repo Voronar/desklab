@@ -9,7 +9,8 @@
  * before entering its sandbox), and the viewer connects. Dma-buf fds travel as
  * SCM_RIGHTS on DLP_IMPORT, one per plane.
  *
- * viewer/src/proto.rs mirrors this file. Change both together.
+ * viewer/src/proto.rs and device/src/present.rs (patches/virtio-nvgpu) mirror this file. Change
+ * them together. docs/frame-protocol.md explains it and says when the version rises.
  */
 #ifndef DLP_H
 #define DLP_H

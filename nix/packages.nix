@@ -66,20 +66,21 @@ let
     cp -r s/driver $out
   '';
 
-  program = name: dir: args: rust.buildRustPackage ({
+  program = name: dir: needs: args: rust.buildRustPackage ({
     pname = name;
     inherit version;
-    src = lib.fileset.toSource { root = src; fileset = lib.fileset.unions ([ (src + "/${dir}") ] ++ lib.optional (dir == "manager") (src + "/service")); };
+    src = lib.fileset.toSource { root = src; fileset = lib.fileset.unions ([ (src + "/${dir}") ] ++ map (d: src + "/${d}") needs); };
     sourceRoot = "source/${dir}";
     cargoLock.lockFile = src + "/${dir}/Cargo.lock";
     doCheck = false;
   } // args);
-  service = program "desklab-service" "service" { cargoBuildFlags = [ "--workspace" ]; };
-  viewer = program "desklab-viewer" "viewer" { };
-  manager = program "desklab-manager" "manager" {
+  service = program "desklab-service" "service" [ "gpu" ] { cargoBuildFlags = [ "--workspace" ]; };
+  viewer = program "desklab-viewer" "viewer" [ ] { };
+  manager = program "desklab-manager" "manager" [ "gpu" "service" ] {
     nativeBuildInputs = [ pkg-config ];
     buildInputs = [ libxcb libxkbcommon fontconfig freetype ];
   };
+  command = program "desklab-gpu" "gpu" [ ] { };
   frame = stdenv.mkDerivation {
     name = "desklab-dlp-check";
     src = src + "/tools/present";
@@ -89,33 +90,42 @@ let
     installPhase = "install -D dlp-check $out/bin/dlp-check";
   };
 
-  libexec = linkFarm "desklab-lib" {
+  # The GPU part, which other VM managers can use without the rest (docs/gpu.md).
+  gpuLib = linkFarm "desklab-gpu-lib" {
     qemu-system-x86_64 = "${machine}/bin/qemu-system-x86_64";
     qemu-img = "${machine}/bin/qemu-img";
     vhost-user-nvgpu = "${backend}/bin/vhost-user-nvgpu";
-    desklab-service = "${service}/bin/desklab-service";
     desklab-viewer = "${viewer}/bin/desklab-viewer";
     dlp-check = "${frame}/bin/dlp-check";
   };
-  share = linkFarm "desklab-share" {
+  gpuShare = linkFarm "desklab-gpu-share" {
     qemu = "${machine}/share/qemu";
-    "ovmf/OVMF_CODE_4M.fd" = "${OVMF.fd}/FV/OVMF_CODE.fd";
-    "ovmf/OVMF_VARS_4M.fd" = "${OVMF.fd}/FV/OVMF_VARS.fd";
     guest-tools = src + "/guest-tools";
     inherit module;
     "guest-tools.nix" = src + "/nix/guest-tools.nix";
     "nvidia-userspace.py" = src + "/scripts/nvidia-userspace.py";
   };
+  gpuEnv = "--set DESKLAB_GPU_LIB ${gpuLib} --set DESKLAB_GPU_SHARE ${gpuShare} --suffix PATH : ${lib.makeBinPath [ python3 xorriso ]}";
+  gpu = runCommand "desklab-gpu-${version}" {
+    nativeBuildInputs = [ makeWrapper ];
+    meta = { description = "The host's NVIDIA GPU for QEMU guests, for VM managers"; mainProgram = "desklab-gpu"; platforms = [ "x86_64-linux" ]; };
+  } "makeWrapper ${command}/bin/desklab-gpu $out/bin/desklab-gpu ${gpuEnv}";
+
+  libexec = linkFarm "desklab-lib" { desklab-service = "${service}/bin/desklab-service"; };
+  share = linkFarm "desklab-share" {
+    "ovmf/OVMF_CODE_4M.fd" = "${OVMF.fd}/FV/OVMF_CODE.fd";
+    "ovmf/OVMF_VARS_4M.fd" = "${OVMF.fd}/FV/OVMF_VARS.fd";
+  };
 in
 runCommand "desklab-${version}" {
   nativeBuildInputs = [ makeWrapper ];
-  passthru = { inherit machine backend module service viewer manager frame; };
+  passthru = { inherit gpu machine backend module service viewer manager frame; };
   meta = { description = "Linux desktops in virtual machines, on the host's NVIDIA GPU"; mainProgram = "desklab-manager"; platforms = [ "x86_64-linux" ]; };
 } ''
   for p in ${service}/bin/desklab ${manager}/bin/desklab-manager; do
     makeWrapper $p $out/bin/''${p##*/} \
-      --set DESKLAB_LIB ${libexec} --set DESKLAB_SHARE ${share} \
-      --suffix PATH : ${lib.makeBinPath [ python3 xorriso openssh ]} \
+      --set DESKLAB_LIB ${libexec} --set DESKLAB_SHARE ${share} ${gpuEnv} \
+      --suffix PATH : ${lib.makeBinPath [ openssh ]} \
       --suffix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ vulkan-loader wayland libGL libxkbcommon libxcb libx11 libxext fontconfig ]}
   done
   for a in desklab-manager desklab-viewer; do install -Dm644 ${src}/packaging/$a.desktop $out/share/applications/$a.desktop; done

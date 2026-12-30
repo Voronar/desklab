@@ -60,7 +60,7 @@ All paths start with `/v1`. New fields can appear at any time and clients ignore
 ```
 
 - **`state`**: `off`, `starting`, `running`, `stopping`, `saving` (its disk is being saved or put back). `running` means that QEMU runs. Whether the guest has drawn something is `guest.first_frame`.
-- **`guest`** is what the backend saw since the VM was started; no SSH is involved, and a restart inside the guest clears nothing. It is `null` in safe mode. The supervisor reads it in the backend's log.
+- **`guest`** is what the backend saw since the VM was started; no SSH is involved, and a restart inside the guest clears nothing. It is `null` in safe mode. The backend tells the supervisor ([its reports](gpu.md)).
   - `module`: the guest tools' kernel module has connected. `protocol`: the version of its messages; if the backend has another one, the VM gets the problem `protocol_mismatch`.
   - `libraries`: the release of NVIDIA's libraries that programs there use. If only others than the host's were seen for 20 seconds, the problem is `libraries_mismatch`. One program with its own libraries, as in a container, is no problem.
   - `first_frame`: a desktop has sent a picture.

@@ -1,13 +1,11 @@
 //! Processes, locks, QEMU's control connection and the like.
+pub use desklab_gpu::sys::{detached, hold, lock, tail, try_lock, Lock};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// A process, named so that a reused pid isn't mistaken for it: pid and kernel start time.
@@ -54,24 +52,6 @@ pub fn memory_mib() -> u64 {
 }
 
 pub fn cpus() -> u32 { std::thread::available_parallelism().map_or(1, |n| n.get() as u32) }
-
-/// Its own session, so that a Ctrl+C in our terminal doesn't reach it.
-pub fn detached(cmd: &mut Command) -> &mut Command {
-    unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) }
-}
-
-/// Holds a lock file until dropped.
-pub struct Lock(#[allow(dead_code)] File);
-pub fn lock(path: &Path) -> std::io::Result<Lock> { flock(path, libc::LOCK_EX) }
-/// Fails when another process holds it.
-pub fn try_lock(path: &Path) -> std::io::Result<Lock> { flock(path, libc::LOCK_EX | libc::LOCK_NB) }
-fn flock(path: &Path, how: i32) -> std::io::Result<Lock> {
-    let f = File::options().create(true).append(true).open(path)?;
-    if unsafe { libc::flock(f.as_raw_fd(), how) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(Lock(f))
-}
 
 /// One command to QEMU. It serves one client at a time, so the connection is not kept.
 pub fn qmp(socket: &Path, command: &str, args: Value) -> std::io::Result<()> {
@@ -126,19 +106,6 @@ pub fn local_time(format: &str) -> String {
         libc::strftime(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &tm)
     };
     String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
-/// The end of a file, at most `max` bytes; empty if it can't be read.
-pub fn tail(path: &Path, max: u64) -> Vec<u8> {
-    let read = || -> std::io::Result<Vec<u8>> {
-        let mut f = File::open(path)?;
-        let len = f.metadata()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(max)))?;
-        let mut v = vec![];
-        f.take(max).read_to_end(&mut v)?;
-        Ok(v)
-    };
-    read().unwrap_or_default()
 }
 
 /// Size of a qcow2 image as the guest sees it, and the image it builds on.

@@ -19,7 +19,7 @@ fn vm(name: &str, state: State) -> Vm {
 
 fn host(level: Level) -> Host {
     Host { ready: level != Level::Stop, max_running: 1, kvm: true, libraries: true, cpus: 16, memory_mib: 32000, disk_free_gib: 100,
-           driver: Driver { version: Some("1.2.3".into()), level, message: "the driver".into() } }
+           driver: Driver { version: Some("1.2.3".into()), level, message: "the driver".into(), reason: None } }
 }
 
 impl Bench {

@@ -2,11 +2,13 @@
 //! in a Wayland window, with no CPU copy: each buffer becomes a wl_buffer
 //! through zwp_linux_dmabuf_v1, and wp_presentation reports when it was shown.
 //!
-//!   desklab-viewer SOCKET [--title NAME] [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]]
-//!                  [--qmp QMP.sock [--agent AGENT.sock]]
+//!   desklab-viewer SOCKET [--title NAME] [--window-title TEXT] [--app-id ID] [--qmp QMP.sock [--agent AGENT.sock]]
+//!                  [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]]
 //!
 //! The window can be resized; the picture is scaled to it (src/window.rs). Its bar has the
-//! VM's name, menus and buttons (src/bar.rs), as the desktop likes them (src/desktop.rs).
+//! VM's name (--title), menus and buttons (src/bar.rs), as the desktop likes them (src/desktop.rs).
+//! The desktop's own lists show --window-title, or else the name. --app-id is the name of the
+//! .desktop file that has the window's icon, for a VM manager with one of its own.
 //! With --qmp, keyboard and pointer input in the window go to QEMU (src/input.rs).
 //! --agent is where QEMU's agent in the guest answers, for a clean shutdown.
 //!
@@ -403,6 +405,8 @@ fn main() {
     let mut qmp_path: Option<String> = None;
     let mut agent = None;
     let mut title = None;
+    let mut window_title = None;
+    let mut app_id = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -411,6 +415,8 @@ fn main() {
             "--qmp" => { i += 1; qmp_path = args.get(i).cloned(); }
             "--agent" => { i += 1; agent = args.get(i).map(Into::into); }
             "--title" => { i += 1; title = args.get(i).cloned(); }
+            "--window-title" => { i += 1; window_title = args.get(i).cloned(); }
+            "--app-id" => { i += 1; app_id = args.get(i).cloned(); }
             "--lead-us" => { i += 1; lead_us = args.get(i).and_then(|s| s.parse().ok()); }
             "--target-fps" => { i += 1; target_fps = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.0); }
             s if sock_path.is_none() => sock_path = Some(s.to_string()),
@@ -419,7 +425,7 @@ fn main() {
         i += 1;
     }
     let Some(sock_path) = sock_path else {
-        eprintln!("usage: desklab-viewer SOCKET [--title NAME] [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]] [--qmp QMP.sock [--agent AGENT.sock]]");
+        eprintln!("usage: desklab-viewer SOCKET [--title NAME] [--window-title TEXT] [--app-id ID] [--qmp QMP.sock [--agent AGENT.sock]] [--log FILE.csv] [--fullscreen] [--target-fps N [--lead-us N]]");
         std::process::exit(2);
     };
 
@@ -468,13 +474,14 @@ fn main() {
     let timer = timing.as_ref().map(|m| m.get_timer(&surface, &qh, ()));
     let xs = wm.get_xdg_surface(&surface, &qh, ());
     let top = xs.get_toplevel(&qh, ());
-    top.set_title(title.as_ref().map_or("desklab viewer".into(), |t| format!("{t} - desklab")));
-    top.set_app_id("desklab-viewer".into());
+    let title: String = title.unwrap_or_else(|| "Virtual machine".into());
+    top.set_title(window_title.unwrap_or_else(|| title.clone()));
+    top.set_app_id(app_id.unwrap_or_else(|| "desklab-viewer".into()));
     if fullscreen {
         top.set_fullscreen(None);
     }
     st.win = Some(window::Window::new(&globals, &qh, &compositor, &surface, xs, top,
-                                      title.as_deref().unwrap_or("desklab"), seat.is_some()));
+                                      &title, seat.is_some()));
     // Tests set DLP_KEEP_AWAKE: when an idle desktop turns its screen off, the frames end.
     let _awake = std::env::var_os("DLP_KEEP_AWAKE").and_then(|_| {
         let m: zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 = globals.bind(&qh, 1..=1, ()).ok()?;
@@ -840,6 +847,7 @@ fn main() {
                                 b.wl.destroy();
                             }
                         }
+                        Ok(proto::Msg::Unknown) => {}
                         Err(e) => { eprintln!("viewer: bad message: {e}"); std::process::exit(1); }
                     },
                     // The producer closing with our feedback still unread is a reset, not an error.

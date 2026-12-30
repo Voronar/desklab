@@ -132,8 +132,19 @@ dependencies = [
 name = "desklab-api"
 version = "0.1.0"
 dependencies = [
+ "desklab-gpu",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "desklab-gpu"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -141,6 +152,7 @@ name = "desklab-service"
 version = "0.1.0"
 dependencies = [
  "desklab-api",
+ "desklab-gpu",
  "http-body-util",
  "humantime",
  "hyper",
@@ -149,7 +161,6 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "toml",
  "toml_edit",

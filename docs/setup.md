@@ -12,7 +12,7 @@ scripts/check-host.sh
 ```
 
 The rest of this page happens in that shell. The check lists what Nix can't bring:
-- **An NVIDIA driver with the open kernel modules,** 535.129.03 or newer. 595.112.07 is tested. `service/drivers.txt` lists the releases with tables of their own; an unknown newer one is treated like the nearest older one, with a note at each start.
+- **An NVIDIA driver with the open kernel modules,** 535.129.03 or newer. 595.112.07 is tested. `gpu/drivers.txt` lists the releases with tables of their own; an unknown newer one is treated like the nearest older one, with a note at each start.
 - Read and write access to `/dev/kvm`, `/dev/nvidia*` and `/dev/dri/renderD128`, and a KVM that can keep the guest's memory types (Linux 7.0).
 - A Wayland session, 16 GiB of memory or more, and about 80 GiB of free disk for all guests.
 

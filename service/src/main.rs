@@ -2,7 +2,8 @@
 //! desklab-service _run ...   one VM's supervisor; started by the service
 //! desklab-service tools iso|module    for scripts: make the guest tools disk and print its
 //!                                     path, or print the name of the module's source
-use service::{config::Config, http::{End, Service}, supervisor, tools, vm::Guest};
+use service::{config::Config, http::{End, Service}, supervisor, vm::Guest};
+use desklab_gpu::disk;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -23,7 +24,7 @@ fn main() {
             std::process::exit(supervisor::run(&g, flags.contains(&"--safe"), !flags.contains(&"--no-window")));
         }
         ["tools", what @ ("iso" | "module")] => {
-            let r = if *what == "iso" { tools::iso(&cfg, &Default::default()).map(|p| p.display().to_string()) } else { tools::module_id(&cfg) };
+            let r = if *what == "iso" { disk::iso(&cfg.gpu, &Default::default()).map(|d| d.path.display().to_string()) } else { disk::module_id(&cfg.gpu) };
             return println!("{}", r.unwrap_or_else(|e| fail(format!("guest tools disk: {e}"))));
         }
         _ => fail("it takes no arguments; the desklab command is for people".into()),

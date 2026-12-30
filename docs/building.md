@@ -22,7 +22,7 @@ When the messages between the guest's module and the backend change so that old 
 A new NVIDIA driver version: [driver versions](driver-versions.md).
 
 ## Tests
-`./desklab test quick` on every change; `cargo test` in `service/` and `manager/` after changes there (`--manifest-path service/Cargo.toml --workspace --target-dir build/target-service`). The guests' tests are in the [README](../README.md#testing).
+`./desklab test quick` on every change; `cargo test` in `gpu/`, `service/` and `manager/` after changes there (`--manifest-path service/Cargo.toml --workspace --target-dir build/target-service`). The guests' tests are in the [README](../README.md#testing).
 
 **The performance gate** (`./desklab test perf <guest>`) shows its window on your real screen and compares the guest with the same program on the host. It fails when the guest misses over 1 frame per 1000 more, or shows frames a whole frame later. An idle GPU lowers its clocks, which changes the result, so lock them first:
 ```
@@ -37,13 +37,15 @@ sudo nvidia-smi -rgc
 
 ## Packages
 ```
-scripts/release.sh          # the quick tests, then build/release/desklab-<version>-x86_64.tar.zst and .deb
+scripts/release.sh          # the quick tests, then the files below in build/release/
 nix run                     # the manager, built from the same revisions and patches
 nix run .#desklab -- list   # the command
+nix run .#gpu -- check      # the GPU part alone
 ```
 
 - `release.sh` builds in a container of Ubuntu 24.04 (needs Docker), so the files run there and on everything newer. It publishes nothing.
-- `scripts/install.sh <folder>` puts a build into the installed layout, which `service/api/src/paths.rs` describes. The `.deb` and the tarball are made with it.
+- There are two packages: `desklab-gpu`, the GPU part, which [other VM managers](gpu.md) can use alone, and `desklab`, which needs it. The tarball `desklab-<version>` contains both, `desklab-gpu-<version>` only the first.
+- `scripts/install.sh <folder> [gpu|app]` puts a build into the installed layout, which `gpu/src/files.rs` and `service/api/src/paths.rs` describe. The `.deb`s and the tarballs are made with it.
 - When a revision in `patches/sources` changes, `nix/packages.nix` needs its new hash.
 - NVIDIA's libraries are in none of them; each computer downloads its own driver's.
 - The version is the one in `service/cli/Cargo.toml`.

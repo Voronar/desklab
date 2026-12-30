@@ -13,7 +13,8 @@ measurements are in [the findings](docs/findings/README.md).
 
 **Documentation:** [using desklab](docs/guide.md) · [setup from the repository](docs/setup.md) ·
 [building, tests, packages](docs/building.md) · [the service and its API](docs/api.md) ·
-[NVIDIA driver versions](docs/driver-versions.md)
+[NVIDIA driver versions](docs/driver-versions.md) · [the GPU part for other VM
+managers](docs/gpu.md)
 
 ## Architecture
 
@@ -74,6 +75,11 @@ tests ───────────┘
 
 A VM doesn't depend on the service, and the service not on its clients.
 
+What makes the GPU work in a guest (the driver check, the guest tools disk, the backend and its
+reports, QEMU's options, the viewer) is a part of its own, `gpu/`. The service uses it as a
+library. Any other program that starts QEMU can use the same through the command
+[`desklab-gpu`](docs/gpu.md).
+
 ## Getting started
 
 [Setup](docs/setup.md) goes from a clone to running tests. In short:
@@ -88,7 +94,7 @@ scripts/nixos-install.sh       # or scripts/fedora-install.sh gnome|kde
 ```
 
 `./desklab --help` lists the commands and [the guide](docs/guide.md) explains them.
-`scripts/release.sh` makes a `.deb` and a tarball, `nix run` starts the manager from a Nix
+`scripts/release.sh` makes `.deb`s and tarballs, `nix run` starts the manager from a Nix
 package ([building](docs/building.md#packages)).
 
 **Keep the host's screen from blanking while a guest runs:** if the GPU goes to sleep, the
@@ -120,22 +126,23 @@ last good run; results and logs are in `build/results/tests/`. Failures we know 
     events (0005), the virtual display (0006), native fences and syncobjs in the guest (0007), the
     host's refresh rate and flip times (0008, 0011, 0014), the current frame for a new viewer
     (0009), who owns a buffer (0010, 0013), device resets (0012), the host-drawn pointer (0015),
-    version reports (0016), a frame for screenshots (0017).
+    version reports (0016), a frame for screenshots (0017), the guest's status for programs (0020).
   - `qemu/`: vhost-user device config up to 4 KiB; shared-memory mappings kept out of the
     back-end's memory table; device resets passed on; a sleeping host GPU survived (not tested).
   - `nesbox/`: honour guest PAT on Intel.
+- `gpu/`: the GPU part, as a library and as the command `desklab-gpu`. `drivers.txt` lists the
+  NVIDIA releases we have tables for. `examples/gpu-vm.py`: a small VM manager built on it.
 - `viewer/`: `desklab-viewer`, the Wayland viewer with its title bar and menus (Rust).
 - `service/`: `desklab-service`, which runs the VMs (`src/`), the `desklab` command (`cli/`), and
-  what they share with the manager (`api/`): types, file locations, a client. `drivers.txt` lists
-  the NVIDIA releases we have tables for.
+  what they share with the manager (`api/`): types, file locations, a client.
 - `manager/`: `desklab-manager`, the window to make, set up, start and stop VMs (Rust, GPUI Kit).
-- `tools/present/`: the producer/viewer protocol (`dlp.h`), the test presenter
+- `tools/present/`: the producer/viewer protocol (`dlp.h`; [explained](docs/frame-protocol.md)), the test presenter
   (host and guest modes), and `dlp-check` (reads frames back for CRC checks).
 - `desklab`: starts the built command. `cli/`: the tests (`checks.py`), their client for the
   service (`guest.py`), and the driver check that works before anything is built (`driver.py`).
 - `guest-tools/`: what goes on the guest tools disk, next to NVIDIA's libraries and the module's
   source: the installer and the part that runs at each start. For Fedora, Ubuntu and Pop!_OS;
-  `nix/guest-tools.nix` is the same for NixOS. The service makes the disk.
+  `nix/guest-tools.nix` is the same for NixOS. `gpu/` makes the disk.
 - `packaging/`: menu entries, systemd units, the release container.
 - `guests/`: one small file per guest: disk, SSH port, sizes. `images`: the installer ISOs,
   with addresses and checksums.

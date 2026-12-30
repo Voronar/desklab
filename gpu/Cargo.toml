@@ -1,0 +1,15 @@
+[package]
+name = "desklab-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "The host's NVIDIA GPU for a QEMU guest: driver check, guest tools disk, backend and its status"
+license = "Apache-2.0"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+debug = 1

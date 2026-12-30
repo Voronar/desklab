@@ -1,0 +1,200 @@
+desklab: the guest's state for the program that starts the backend, without reading its log
+
+--status-fd names an open descriptor, usually a pipe. The backend writes a line of JSON there when
+the guest's driver starts, when a program there shows which release of NVIDIA's libraries it uses,
+and at the first frame (device/src/status.rs). Any VM manager can use it; desklab-gpu does.
+
+A viewer that speaks another version of the frame protocol is now refused.
+
+Applies after 0001-0019.
+It also ends its process when QEMU has gone; before, it cleaned up and then waited for ever.
+
+--- a/device/bin/vhost-user-nvgpu.rs
++++ b/device/bin/vhost-user-nvgpu.rs
+@@ -79,6 +79,11 @@
+     /// hand it the guest's presented buffers as dma-bufs. Off when omitted.
+     #[arg(long)]
+     present_socket: Option<PathBuf>,
++
++    /// desklab: an open descriptor to report the guest's state on, as lines of
++    /// JSON (`device::status`).
++    #[arg(long)]
++    status_fd: Option<RawFd>,
+ }
+ 
+ /// Places device memory through the vhost-user backend request channel.
+@@ -1089,6 +1094,9 @@
+ fn main() -> anyhow::Result<()> {
+     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+     let args = Args::parse();
++    if let Some(fd) = args.status_fd {
++        device::status::open(fd).map_err(|e| anyhow::anyhow!("--status-fd {fd}: {e}"))?;
++    }
+     // Before any device is opened: the host driver judges every guest call by
+     // this process's credentials (device::posture).
+     device::posture::enforce()?;
+@@ -1168,7 +1176,8 @@
+         .expect("nvidia lock")
+         .teardown();
+     log::info!("backend exited");
+-    Ok(())
++    // Returning would drop the daemon, which waits for its queue's thread, and nothing ends that one.
++    std::process::exit(0)
+ }
+ 
+ #[cfg(test)]
+--- a/device/src/lib.rs
++++ b/device/src/lib.rs
+@@ -20,6 +20,7 @@
+ pub mod replay;
+ pub mod sandbox;
+ pub mod shm;
++pub mod status;
+ pub mod userspace;
+ pub mod virtio;
+ pub mod vram;
+--- a/device/src/nvidia/ioctl.rs
++++ b/device/src/nvidia/ioctl.rs
+@@ -51,7 +51,7 @@
+     /// desklab: NVIDIA's libraries send their release with `NV_ESC_CHECK_VERSION_STR`,
+     /// in the same struct, and rely on the driver to refuse another one. We turn the
+     /// check into a question, so a guest with the wrong libraries never hears of it.
+-    /// Say it here instead, once per release; the supervisor reads this line. The guest
++    /// Say it here instead, once per release (`crate::status`). The guest
+     /// chooses the text, so only a version is let through, and not many of them.
+     pub(super) fn note_guest_libraries(&mut self, param_in: &[u8]) {
+         let Some(tail) = param_in.get(8..) else { return };
+@@ -62,6 +62,7 @@
+         }
+         if self.guest_libraries.insert(text.to_owned()) {
+             log::info!("guest libraries: NVIDIA {text}");
++            crate::status::libraries(text);
+         }
+     }
+ 
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -1002,9 +1002,9 @@
+             MsgType::Mmap => self.handle_mmap(payload, resp_buf),
+             MsgType::Munmap => self.handle_munmap(payload, resp_buf),
+             MsgType::GetProcFiles => {
+-                // desklab: the driver asks once, each time it starts. The supervisor
+-                // reads this line.
++                // desklab: the driver asks once, each time it starts.
+                 log::info!("guest driver: protocol {}, ours is {}", hdr.padding.max(1), protocol::PROTOCOL);
++                crate::status::module(hdr.padding.max(1), protocol::PROTOCOL);
+                 if let Some(link) = self.present_link() {
+                     link.lock().unwrap().guest_started();
+                 }
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -31,6 +31,7 @@
+ };
+ 
+ // dlp message types (tools/present/dlp.h)
++const DLP_VERSION: u32 = 1;
+ const DLP_HELLO: u32 = 1;
+ const DLP_FRAME_DONE: u32 = 2;
+ const DLP_RELEASE: u32 = 3;
+@@ -382,6 +383,11 @@
+                 continue;
+             }
+             match get32(b, 0) {
++                DLP_HELLO if b.len() >= 16 && get32(b, 8) != DLP_VERSION => {
++                    let why = format!("it speaks version {} of the protocol, not {DLP_VERSION}", get32(b, 8));
++                    self.drop_viewer(&why, &mut out);
++                    break;
++                }
+                 DLP_HELLO if b.len() >= 16 => {
+                     log::info!("present: viewer HELLO, {} format/modifier pairs", get32(b, 12));
+                     if !self.shown {
+@@ -593,6 +599,7 @@
+             );
+             self.buffers.insert(key, Exported { id, fd: Arc::new(fd), desc });
+             exported = true;
++            crate::status::first_frame();
+         }
+         let b = &self.buffers[&key];
+         let id = b.id;
+--- a/device/src/status.rs
++++ b/device/src/status.rs
+@@ -0,0 +1,79 @@
++//! desklab: what we learn about the guest, for the program that started us.
++//!
++//! One JSON object per line, on a descriptor it hands us (`--status-fd`, usually a pipe), so the
++//! sandbox needs no new rule and nobody has to read our log. It is told, never asked: if it
++//! doesn't read, or is gone, the guest goes on and the line is lost.
++//!
++//! ```text
++//! {"event":"module","protocol":1,"ours":1}          the guest's driver has started
++//! {"event":"libraries","version":"595.112.07"}      a program there uses NVIDIA's libraries of
++//!                                                   this release; once per release
++//! {"event":"first_frame"}                           once
++//! ```
++//! Readers ignore events and fields they don't know.
++
++use std::fs::File;
++use std::io::{self, Write};
++use std::os::fd::{FromRawFd, RawFd};
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static OUT: OnceLock<File> = OnceLock::new();
++static FRAME: AtomicBool = AtomicBool::new(false);
++
++/// Report there from now on. Takes the descriptor over.
++pub fn open(fd: RawFd) -> io::Result<()> {
++    // Before anything owns it: a wrong number must not close someone else's descriptor.
++    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
++    if fd <= 2 || flags < 0 {
++        return Err(io::Error::from_raw_os_error(libc::EBADF));
++    }
++    unsafe {
++        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
++        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
++    }
++    let _ = OUT.set(unsafe { File::from_raw_fd(fd) });
++    Ok(())
++}
++
++fn say(line: String) {
++    if let Some(mut f) = OUT.get() {
++        let _ = f.write_all(line.as_bytes()); // short enough for a pipe to take whole or not at all
++    }
++}
++
++pub fn module(protocol: u32, ours: u32) {
++    say(format!("{{\"event\":\"module\",\"protocol\":{protocol},\"ours\":{ours}}}\n"));
++}
++
++/// `version` is digits and dots; the caller has checked.
++pub fn libraries(version: &str) {
++    say(format!("{{\"event\":\"libraries\",\"version\":\"{version}\"}}\n"));
++}
++
++pub fn first_frame() {
++    if !FRAME.swap(true, Ordering::Relaxed) {
++        say("{\"event\":\"first_frame\"}\n".into());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Read;
++
++    #[test]
++    fn it_tells_and_never_waits() {
++        assert!(open(9999).is_err());
++        let mut p = [0; 2];
++        assert_eq!(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
++        open(p[1]).unwrap();
++        module(1, 2);
++        libraries("595.112.07");
++        let mut b = [0; 4096];
++        let n = unsafe { File::from_raw_fd(libc::dup(p[0])) }.read(&mut b).unwrap();
++        assert_eq!(std::str::from_utf8(&b[..n]).unwrap(),
++                   "{\"event\":\"module\",\"protocol\":1,\"ours\":2}\n{\"event\":\"libraries\",\"version\":\"595.112.07\"}\n");
++        for _ in 0..10_000 { module(1, 1); } // more than a pipe holds
++    }
++}

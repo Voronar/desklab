@@ -86,6 +86,11 @@ def q_viewer(extra=()):
     return _cargo(ROOT / "viewer", "--target-dir", BUILT / "target-viewer", extra=extra)
 
 
+def q_gpu(extra=()):
+    """The part for other VM managers, with stand-ins for the backend and NVIDIA's libraries."""
+    return _cargo(ROOT / "gpu", "--target-dir", BUILT / "target-gpu", extra=extra)
+
+
 def q_service(extra=()):
     """The service with stand-ins for QEMU, the backend and the viewer."""
     return _cargo(ROOT / "service", "--workspace", "--target-dir", BUILT / "target-service", extra=extra)
@@ -124,7 +129,7 @@ def q_cli():
     return f"{n[1]} passed"
 
 
-QUICK = {"sources": q_sources, "backend-units": q_backend, "viewer-units": q_viewer,
+QUICK = {"sources": q_sources, "backend-units": q_backend, "viewer-units": q_viewer, "gpu-units": q_gpu,
          "service-units": q_service, "manager-units": q_manager,
          "message-formats": q_formats, "cli-units": q_cli}
 
