@@ -29,6 +29,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel::{self, ResizeEdge}};
 
 use crate::bar::{self, Action, Bar, Target};
+use crate::desktop::Setting;
 use crate::draw::{Font, Image};
 use crate::{now_ns, State};
 
@@ -441,6 +442,22 @@ impl Window {
         }
         if self.buf.0 > 0 {
             self.draw();
+        }
+    }
+
+    /// The desktop has told a setting; `refresh` draws the bar.
+    pub fn follow(&mut self, s: Setting) {
+        let Some(p) = self.panel.as_mut() else { return };
+        match s {
+            Setting::Light(on) => p.bar.look.light = on,
+            Setting::Buttons(b) if b != p.bar.look.buttons => {
+                p.bar.look.buttons = b;
+                // Everything has moved, but not the pointer.
+                p.bar.close();
+                let under = (self.over == Over::Bar).then(|| p.bar.bar_at(self.pointer.0));
+                p.bar.hover(under);
+            }
+            Setting::Buttons(_) => {}
         }
     }
 

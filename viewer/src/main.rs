@@ -6,7 +6,7 @@
 //!                  [--qmp QMP.sock [--agent AGENT.sock]]
 //!
 //! The window can be resized; the picture is scaled to it (src/window.rs). Its bar has the
-//! VM's name, menus and buttons (src/bar.rs).
+//! VM's name, menus and buttons (src/bar.rs), as the desktop likes them (src/desktop.rs).
 //! With --qmp, keyboard and pointer input in the window go to QEMU (src/input.rs).
 //! --agent is where QEMU's agent in the guest answers, for a clean shutdown.
 //!
@@ -15,6 +15,7 @@
 
 mod bar;
 mod cursor;
+mod desktop;
 mod draw;
 mod input;
 mod proto;
@@ -30,6 +31,7 @@ use std::sync::Arc;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_seat, wl_surface};
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
@@ -188,6 +190,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 }
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
+delegate_noop!(State: ignore zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(st: &mut Self, _: &wl_output::WlOutput, ev: wl_output::Event, _: &(),
              _: &Connection, _: &QueueHandle<Self>) {
@@ -423,6 +427,7 @@ fn main() {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
+    let mut settings = desktop::Settings::watch(); // early: mostly there before the first frame
     let conn = Connection::connect_to_env().expect("viewer: no Wayland display");
     let (globals, mut queue) = registry_queue_init::<State>(&conn).expect("viewer: registry");
     let qh = queue.handle();
@@ -470,6 +475,11 @@ fn main() {
     }
     st.win = Some(window::Window::new(&globals, &qh, &compositor, &surface, xs, top,
                                       title.as_deref().unwrap_or("desklab"), seat.is_some()));
+    // Tests set DLP_KEEP_AWAKE: when an idle desktop turns its screen off, the frames end.
+    let _awake = std::env::var_os("DLP_KEEP_AWAKE").and_then(|_| {
+        let m: zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1 = globals.bind(&qh, 1..=1, ()).ok()?;
+        Some(m.create_inhibitor(&surface, &qh, ()))
+    });
     surface.commit();
     st.cursor = Some(cursor::Cursor::new(&globals, &qh, &compositor));
     st.input.setup(&surface, seat, inhibit_mgr);
@@ -689,6 +699,7 @@ fn main() {
             libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: if eof { -1 } else { sfd }, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: st.input.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: settings.fd(), events: libc::POLLIN, revents: 0 },
         ];
         let watched = sync.as_ref().map(|s| s.watch()).unwrap_or_default();
         pfd.extend(watched.iter().map(|&(fd, _)| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }));
@@ -703,9 +714,16 @@ fn main() {
         if pfd[2].revents != 0 {
             st.input.drain_replies();
         }
+        if pfd[3].revents != 0 {
+            for s in settings.news() {
+                if let Some(w) = st.win.as_mut() {
+                    w.follow(s);
+                }
+            }
+        }
         if let Some(s) = sync.as_mut() {
             for (i, &(_, id)) in watched.iter().enumerate() {
-                if pfd[3 + i].revents != 0 && s.released(id) && !eof {
+                if pfd[4 + i].revents != 0 && s.released(id) && !eof {
                     let _ = send(sfd, &proto::release(id));
                 }
             }

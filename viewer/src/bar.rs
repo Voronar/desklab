@@ -2,8 +2,9 @@
 //! close. What is where, what a click means, and how it looks; src/window.rs puts it on the
 //! screen and carries out the actions.
 //!
-//! Sizes, icons and colours are those of the manager's title bar (GPUI Kit's, dark theme),
-//! so that the two look like one program.
+//! Sizes, icons, colours and the buttons' places are those of the manager's title bar (GPUI
+//! Kit's), so that the two look like one program. Light or dark and the buttons' order are
+//! the desktop's choice (src/desktop.rs).
 
 use crate::draw::{Font, Image};
 
@@ -16,14 +17,28 @@ const LINE: i32 = 9;
 const EDGE: i32 = 5; // above the first item and below the last
 const CHECK: i32 = 28; // left of an item's text
 const ROUND: f32 = 10.0;
+const LEFT: i32 = 12; // before buttons on the left; the corner's rounding doesn't reach them
+const GAP: i32 = 6; // before the first menu's name
 
-const BACK: u32 = 0x171717;
-const MENU: u32 = 0x0a0a0a;
-const RIM: u32 = 0x262626;
-const HOVER: u32 = 0x292929;
-const FORE: u32 = 0xfafafa;
-const DIM: u32 = 0xa1a1a1;
-const RED: u32 = 0xc9372c;
+struct Theme {
+    back: u32,
+    menu: u32,
+    rim: u32,
+    hover: u32,
+    fore: u32,
+    dim: u32,
+    red: u32,
+    on_red: u32,
+}
+
+const DARK: Theme = Theme {
+    back: 0x171717, menu: 0x0a0a0a, rim: 0x262626, hover: 0x292929, fore: 0xfafafa, dim: 0xa1a1a1,
+    red: 0xc9372c, on_red: 0xfafafa,
+};
+const LIGHT: Theme = Theme {
+    back: 0xf8f8f8, menu: 0xffffff, rim: 0xe5e5e5, hover: 0xe5e5e5, fore: 0x0a0a0a, dim: 0x737373,
+    red: 0xef4444, on_red: 0xfafafa,
+};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -79,7 +94,61 @@ const MENUS: [(&str, &[Option<Item>]); 3] = [
     ]),
 ];
 
-const BUTTONS: [Action; 3] = [Action::Minimize, Action::Maximize, Action::Close];
+/// The window buttons on each side, from left to right.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Buttons {
+    left: [Option<Action>; 3],
+    right: [Option<Action>; 3],
+}
+
+impl Default for Buttons {
+    fn default() -> Buttons {
+        Buttons { left: [None; 3], right: [Some(Action::Minimize), Some(Action::Maximize), Some(Action::Close)] }
+    }
+}
+
+impl Buttons {
+    /// GNOME's button-layout, such as "close,minimize:maximize", read as GPUI does: names we
+    /// don't have (appmenu) are left out, and if there are no others it is the usual layout.
+    pub fn parse(layout: &str) -> Buttons {
+        let (left, right) = layout.split_once(':').unwrap_or(("", layout));
+        let (mut seen, mut unknown) = (Vec::new(), false);
+        let mut side = |names: &str| {
+            let (mut out, mut n) = ([None; 3], 0);
+            for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                let a = match name {
+                    "minimize" => Action::Minimize,
+                    "maximize" => Action::Maximize,
+                    "close" => Action::Close,
+                    _ => { unknown = true; continue }
+                };
+                if !seen.contains(&a) {
+                    seen.push(a);
+                    out[n] = Some(a);
+                    n += 1;
+                }
+            }
+            out
+        };
+        let b = Buttons { left: side(left), right: side(right) };
+        if unknown && seen.is_empty() { Buttons::default() } else { b }
+    }
+
+    /// How much of the bar's width they take on the left and on the right.
+    fn room(&self) -> (i32, i32) {
+        let width = |side: &[Option<Action>; 3]| side.iter().flatten().count() as i32 * BUTTON;
+        let (left, right) = (width(&self.left), width(&self.right));
+        (if left > 0 { LEFT + left } else { 0 }, right)
+    }
+
+    /// Each with its left edge in a bar of this width.
+    fn places(self, width: i32) -> impl Iterator<Item = (Action, i32)> {
+        let from = |x: i32, side: [Option<Action>; 3]| {
+            side.into_iter().flatten().enumerate().map(move |(i, a)| (a, x + i as i32 * BUTTON))
+        };
+        from(LEFT, self.left).chain(from(width - self.room().1, self.right))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Target {
@@ -102,6 +171,8 @@ pub struct Look {
     pub shortcuts: bool,
     /// QEMU listens to us.
     pub control: bool,
+    pub light: bool,
+    pub buttons: Buttons,
 }
 
 /// Everything the picture of the bar and the menu depends on.
@@ -110,7 +181,7 @@ pub type Key = (Look, Option<usize>, Option<Target>, Option<usize>);
 pub struct Bar {
     font: Font,
     title: String,
-    /// Where each menu's name starts, and where the last one ends.
+    /// Where each menu's name starts and where the last one ends, after the buttons on the left.
     names: Vec<i32>,
     pub look: Look,
     open: Option<usize>,
@@ -122,7 +193,7 @@ pub struct Bar {
 
 impl Bar {
     pub fn new(font: Font, title: &str) -> Bar {
-        let mut names = vec![6];
+        let mut names = vec![GAP];
         for (name, _) in &MENUS {
             names.push(names.last().unwrap() + font.width(name, TEXT).ceil() as i32 + 2 * PAD);
         }
@@ -139,13 +210,17 @@ impl Bar {
 
     // --- what is where
 
+    /// Where a menu's name starts; the one after the last: where that ends.
+    fn name_x(&self, i: usize) -> i32 {
+        self.look.buttons.room().0 + self.names[i]
+    }
+
     pub fn bar_at(&self, x: f64) -> Target {
         let x = x.floor() as i32;
-        let b = (self.look.width - x - 1).div_euclid(BUTTON);
-        if (0..3).contains(&b) {
-            return Target::Button(BUTTONS[2 - b as usize]);
+        if let Some((a, _)) = self.look.buttons.places(self.look.width).find(|&(_, left)| (left..left + BUTTON).contains(&x)) {
+            return Target::Button(a);
         }
-        match (0..MENUS.len()).find(|&i| (self.names[i]..self.names[i + 1]).contains(&x)) {
+        match (0..MENUS.len()).find(|&i| (self.name_x(i)..self.name_x(i + 1)).contains(&x)) {
             Some(i) => Target::Menu(i),
             None => Target::Title,
         }
@@ -178,7 +253,7 @@ impl Bar {
             .map(|i| (wide(i.label) + if i.hint.is_empty() { 0 } else { 28 + wide(i.hint) }).max(i.confirm.map_or(0, wide)))
             .max().unwrap_or(0) + CHECK + 16;
         let h = self.rows().last().map_or(0, |(_, _, top, h)| top + h) + EDGE;
-        Some((self.names[m].min(self.look.width - w).max(0), HEIGHT, w, h))
+        Some((self.name_x(m).min(self.look.width - w).max(0), HEIGHT, w, h))
     }
 
     fn can(&self, a: Action) -> bool {
@@ -277,46 +352,46 @@ impl Bar {
 
     // --- looks
 
+    fn theme(&self) -> &'static Theme {
+        if self.look.light { &LIGHT } else { &DARK }
+    }
+
     pub fn draw(&self) -> Image {
-        let l = &self.look;
+        let (l, th) = (&self.look, self.theme());
         let mut im = Image::new(l.width, HEIGHT, l.scale);
         let (w, h, mid) = (l.width as f32, HEIGHT as f32, HEIGHT as f32 / 2.0);
         // Only the top corners are round, and only when nothing is next to them.
         let square = l.maximized || l.fullscreen || l.tiled;
         if square {
-            im.rounded((0.0, 0.0, w, h), 0.0, BACK);
+            im.rounded((0.0, 0.0, w, h), 0.0, th.back);
         } else {
-            im.rounded((0.0, 0.0, w, h + ROUND), ROUND, BACK);
+            im.rounded((0.0, 0.0, w, h + ROUND), ROUND, th.back);
         }
-        let fore = if l.active { FORE } else { DIM };
+        let fore = if l.active { th.fore } else { th.dim };
         for (i, (name, _)) in MENUS.iter().enumerate() {
-            let (x, end) = (self.names[i] as f32, self.names[i + 1] as f32);
+            let (x, end) = (self.name_x(i) as f32, self.name_x(i + 1) as f32);
             if self.open == Some(i) || self.over == Some(Target::Menu(i)) {
-                im.rounded((x + 1.0, 5.0, end - x - 2.0, h - 10.0), 5.0, HOVER);
+                im.rounded((x + 1.0, 5.0, end - x - 2.0, h - 10.0), 5.0, th.hover);
             }
             im.text(&self.font, name, x + PAD as f32, mid, TEXT, fore);
         }
         // The name in the middle of the window, or of what the menus and buttons leave of it.
-        let (from, to) = (*self.names.last().unwrap() as f32 + 12.0, w - 3.0 * BUTTON as f32 - 12.0);
+        let (from, to) = (self.name_x(MENUS.len()) as f32 + 12.0, (l.width - l.buttons.room().1) as f32 - 12.0);
         let title = self.font.cut(&self.title, TEXT, to - from);
         let tw = self.font.width(&title, TEXT);
         im.text(&self.font, &title, ((w - tw) / 2.0).min(to - tw).max(from), mid, TEXT, fore);
-        for (i, a) in BUTTONS.into_iter().enumerate() {
-            let left = w - (3 - i) as f32 * BUTTON as f32;
-            let c = left + BUTTON as f32 / 2.0;
+        for (a, x) in l.buttons.places(l.width) {
+            let (left, c) = (x as f32, x as f32 + BUTTON as f32 / 2.0);
+            let (back, on) = if a == Action::Close { (th.red, th.on_red) } else { (th.hover, th.fore) };
             let over = self.over == Some(Target::Button(a));
-            if over {
-                let back = if a == Action::Close { RED } else { HOVER };
-                if a == Action::Close && !square {
-                    // As round as the window's corner, which it reaches: drawn past the
-                    // other three.
-                    im.rounded((left, 0.0, BUTTON as f32, h + ROUND), ROUND, back);
-                    im.rounded((left, 0.0, ROUND, h), 0.0, back);
-                } else {
-                    im.rounded((left, 0.0, BUTTON as f32, h), 0.0, back);
-                }
+            if over && x + BUTTON == l.width && !square {
+                // As round as the window's corner, which it reaches: drawn past the other three.
+                im.rounded((left, 0.0, BUTTON as f32, h + ROUND), ROUND, back);
+                im.rounded((left, 0.0, ROUND, h), 0.0, back);
+            } else if over {
+                im.rounded((left, 0.0, BUTTON as f32, h), 0.0, back);
             }
-            let color = if over { FORE } else { fore };
+            let color = if over { on } else { fore };
             let (r, t) = (4.67, 0.95);
             match a {
                 Action::Minimize => im.line((c - r, mid - 0.5), (c + r, mid - 0.5), t, color),
@@ -339,21 +414,22 @@ impl Bar {
 
     pub fn draw_menu(&self) -> Option<Image> {
         let (_, _, w, h) = self.menu_place()?;
+        let th = self.theme();
         let mut im = Image::new(w, h, self.look.scale);
         let (w, h) = (w as f32, h as f32);
-        im.rounded((0.0, 0.0, w, h), 7.0, MENU);
-        im.outline((0.0, 0.0, w, h), 7.0, 1.0, RIM);
+        im.rounded((0.0, 0.0, w, h), 7.0, th.menu);
+        im.outline((0.0, 0.0, w, h), 7.0, 1.0, th.rim);
         for (i, it, top, ih) in self.rows() {
             let mid = top as f32 + ih as f32 / 2.0;
             let Some(it) = it else {
-                im.rounded((8.0, top as f32 + 4.0, w - 16.0, 1.0), 0.0, RIM);
+                im.rounded((8.0, top as f32 + 4.0, w - 16.0, 1.0), 0.0, th.rim);
                 continue;
             };
             let armed = self.armed == Some(i);
             if armed || self.over == Some(Target::Item(i)) {
-                im.rounded((EDGE as f32, top as f32, w - 2.0 * EDGE as f32, ih as f32), 5.0, if armed { RED } else { HOVER });
+                im.rounded((EDGE as f32, top as f32, w - 2.0 * EDGE as f32, ih as f32), 5.0, if armed { th.red } else { th.hover });
             }
-            let color = if self.can(it.action) { FORE } else { DIM };
+            let color = if armed { th.on_red } else if self.can(it.action) { th.fore } else { th.dim };
             let on = match it.action {
                 Action::Shortcuts => self.look.shortcuts,
                 Action::FullScreen => self.look.fullscreen,
@@ -366,7 +442,7 @@ impl Bar {
             let label = if armed { it.confirm.unwrap_or(it.label) } else { it.label };
             im.text(&self.font, label, CHECK as f32, mid, TEXT, color);
             if !armed {
-                im.text(&self.font, it.hint, w - 16.0 - self.font.width(it.hint, TEXT), mid, TEXT, DIM);
+                im.text(&self.font, it.hint, w - 16.0 - self.font.width(it.hint, TEXT), mid, TEXT, th.dim);
             }
         }
         Some(im)
@@ -398,6 +474,68 @@ mod tests {
         assert_eq!(b.bar_at(799.0 - 3.0 * BUTTON as f64), Target::Title);
         assert_eq!(b.bar_at(7.0), Target::Menu(0));
         assert_eq!(b.bar_at(0.0), Target::Title);
+    }
+
+    #[test]
+    fn layouts_are_read_as_the_manager_does() {
+        use Action::{Close, Maximize, Minimize};
+        let side = |l: &[Action]| std::array::from_fn(|i| l.get(i).copied());
+        for (layout, left, right) in [
+            (":minimize,maximize,close", &[][..], &[Minimize, Maximize, Close][..]),
+            ("close,minimize,maximize:", &[Close, Minimize, Maximize], &[]),
+            ("appmenu:close", &[], &[Close]),
+            ("close , icon : maximize", &[Close], &[Maximize]),
+            ("close:minimize,close,minimize", &[Close], &[Minimize]), // each only once
+            ("minimize,close", &[], &[Minimize, Close]),              // no colon: the right side
+            (":", &[], &[]),                                          // none, as asked
+            ("appmenu:", &[], &[Minimize, Maximize, Close]),          // nothing that we know
+        ] {
+            assert_eq!(Buttons::parse(layout), Buttons { left: side(left), right: side(right) }, "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn buttons_on_the_left_move_the_menus() {
+        let mut b = bar();
+        b.look.buttons = Buttons::parse("close,minimize,maximize:");
+        let (left, w) = (LEFT as f64, BUTTON as f64);
+        assert_eq!(b.bar_at(left - 0.1), Target::Title);
+        assert_eq!(b.bar_at(left), Target::Button(Action::Close));
+        assert_eq!(b.bar_at(left + w), Target::Button(Action::Minimize));
+        assert_eq!(b.bar_at(left + 3.0 * w - 0.1), Target::Button(Action::Maximize));
+        assert_eq!(b.bar_at(left + 3.0 * w), Target::Title);
+        assert_eq!(b.bar_at(left + 3.0 * w + GAP as f64), Target::Menu(0));
+        assert_eq!(b.bar_at(799.9), Target::Title);
+        click(&mut b, Target::Menu(1));
+        assert_eq!(b.menu_place().unwrap().0, b.name_x(1), "a menu opens below its name");
+    }
+
+    #[test]
+    fn missing_buttons_leave_their_place_to_the_title() {
+        let mut b = bar();
+        b.look.buttons = Buttons::parse("appmenu:close");
+        assert_eq!(b.bar_at(799.9), Target::Button(Action::Close));
+        assert_eq!(b.bar_at(799.0 - BUTTON as f64), Target::Title);
+        b.look.buttons = Buttons::parse("close:maximize");
+        assert_eq!(b.bar_at(LEFT as f64), Target::Button(Action::Close));
+        assert_eq!(b.bar_at(799.9), Target::Button(Action::Maximize));
+    }
+
+    #[test]
+    fn the_picture_follows_theme_and_layout() {
+        let mut b = bar();
+        let px = |b: &Bar, x: i32| {
+            let (im, i) = (b.draw(), ((3 * 800 + x) * 4) as usize);
+            u32::from_le_bytes(im.px[i..i + 4].try_into().unwrap()) & 0xffffff
+        };
+        b.hover(Some(Target::Button(Action::Close)));
+        let dark = b.key();
+        assert_eq!((px(&b, 600), px(&b, 780)), (DARK.back, DARK.red));
+        b.look.light = true;
+        assert!(b.key() != dark, "it is drawn again");
+        assert_eq!((px(&b, 600), px(&b, 780)), (LIGHT.back, LIGHT.red));
+        b.look.buttons = Buttons::parse("close:");
+        assert_eq!((px(&b, LEFT + 5), px(&b, 780)), (LIGHT.red, LIGHT.back));
     }
 
     #[test]
@@ -463,10 +601,13 @@ mod tests {
     fn every_menu_fits_the_smallest_window() {
         let mut b = Bar::new(Font::none(), "fedora");
         b.look.width = crate::window::MIN.0;
-        for m in 0..MENUS.len() {
-            b.open = Some(m);
-            let (x, y, w, h) = b.menu_place().unwrap();
-            assert!(x + w <= crate::window::MIN.0 && y + h <= crate::window::MIN.1 + HEIGHT, "{m}: {w}x{h}");
+        for layout in [":minimize,maximize,close", "close,minimize,maximize:"] {
+            b.look.buttons = Buttons::parse(layout);
+            for m in 0..MENUS.len() {
+                b.open = Some(m);
+                let (x, y, w, h) = b.menu_place().unwrap();
+                assert!(x + w <= crate::window::MIN.0 && y + h <= crate::window::MIN.1 + HEIGHT, "{m}: {w}x{h}");
+            }
         }
     }
 }
