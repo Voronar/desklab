@@ -2,8 +2,10 @@
 //! Requests refuse fields they don't know, so a typo is an error. Answers may get new fields and
 //! codes at any time, and clients ignore those they don't know.
 pub mod client;
+pub mod paths;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +22,9 @@ pub enum State {
 pub struct Vm {
     pub name: String,
     pub state: State,
+    /// What a long start is busy with, for people.
+    #[serde(default)]
+    pub progress: Option<String>,
     /// Without the NVIDIA driver and acceleration.
     pub safe: bool,
     /// Runs on a copy that is thrown away when it stops.
@@ -79,6 +84,10 @@ pub struct Guest {
     /// The guest tools' kernel module has connected.
     #[serde(default)]
     pub module: bool,
+    /// The version of the messages between that module and the backend.
+    #[serde(default)]
+    pub protocol: Option<u32>,
+    /// The release of NVIDIA's libraries that programs there use: the host's as soon as one does.
     pub libraries: Option<String>,
     pub first_frame: Option<bool>,
 }
@@ -102,6 +111,11 @@ pub enum Code {
     Crashed,
     /// The GPU backend ended while the VM runs: the picture stands still.
     GpuLost,
+    /// The guest's NVIDIA libraries are of another release than the host's driver.
+    LibrariesMismatch,
+    /// The guest's module and the backend don't speak the same version.
+    ProtocolMismatch,
+    NotEnoughDisk,
     Internal,
     /// Newer than this client.
     #[serde(other)]
@@ -157,6 +171,9 @@ pub struct Host {
     pub cpus: u32,
     pub memory_mib: u64,
     pub disk_free_gib: u64,
+    /// NVIDIA's libraries for this driver are here. If not, the next start downloads them.
+    #[serde(default)]
+    pub libraries: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -182,11 +199,33 @@ pub struct Start {
     pub safe: bool,
     pub window: bool,
     pub temporary: bool,
+    /// See `session_env`.
+    pub env: BTreeMap<String, String>,
+}
+
+/// What the window needs to know about the desktop it opens on. The service may have been
+/// started from elsewhere, so clients send theirs along; what isn't listed here is refused.
+/// DLP_* are the viewer's own switches, for tests.
+pub const SESSION_ENV: [&str; 9] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE", "XDG_ACTIVATION_TOKEN", "DBUS_SESSION_BUS_ADDRESS", "XCURSOR_THEME"];
+
+pub fn is_session_env(name: &str) -> bool { SESSION_ENV.contains(&name) || name.starts_with("DLP_") }
+
+pub fn session_env() -> BTreeMap<String, String> { std::env::vars().filter(|(k, _)| is_session_env(k)).collect() }
+
+/// `POST /v1/vms/{name}/window`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Window {
+    pub env: BTreeMap<String, String>,
+    /// Names the file with the times of its frames; "viewer" if not given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_log: Option<String>,
 }
 
 impl Default for Start {
     fn default() -> Self {
-        Start { safe: false, window: true, temporary: false }
+        Start { safe: false, window: true, temporary: false, env: BTreeMap::new() }
     }
 }
 
@@ -239,6 +278,9 @@ pub struct Change {
     /// `null` takes the installer out.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "given")]
     pub iso: Option<Option<String>>,
+    /// Where the guest's SSH answers on this computer; `null` for nowhere.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "given")]
+    pub ssh_port: Option<Option<u16>>,
     /// `null` when it is ready to use.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "given")]
     pub setup: Option<Option<Setup>>,

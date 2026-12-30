@@ -1,11 +1,11 @@
-//! Which NVIDIA drivers a guest can use. The same rules as cli/driver.py; a test compares the tables.
+//! Which NVIDIA drivers a guest can use. The same rules as cli/driver.py, and the same list.
 use desklab_api::{Action, Code, Driver, Level, Problem};
 
-/// Releases the backend and the guest module have tables of their own for; another one gets the
-/// nearest older one's.
-pub const TABLES: [&str; 7] =
-    ["535.129.03", "580.178.04", "595.71.05", "595.104.02", "595.112.07", "615.71.09", "620.73.04"];
-pub const TESTED: [&str; 1] = ["595.112.07"];
+/// Releases with tables of their own, and whether they are tested, oldest first.
+fn known() -> impl DoubleEndedIterator<Item = (&'static str, bool)> {
+    include_str!("../drivers.txt").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.split_once(' ').map_or((l, false), |(v, word)| (v, word == "tested")))
+}
 
 /// As the backend does: three numbers, or it refuses to start.
 fn parse(version: &str) -> Option<[u32; 3]> {
@@ -25,21 +25,22 @@ pub fn judge(version: Option<&str>, open_modules: bool) -> (Driver, Option<Probl
         return stop(Code::DriverUnsupported,
                     format!("NVIDIA driver {version} is not supported (its version isn't three numbers)"));
     };
-    if Some(v) < parse(TABLES[0]) {
+    let oldest = known().next().unwrap().0;
+    if Some(v) < parse(oldest) {
         return stop(Code::DriverUnsupported,
-                    format!("NVIDIA driver {version} is too old; the oldest that can work is {}", TABLES[0]));
+                    format!("NVIDIA driver {version} is too old; the oldest that can work is {oldest}"));
     }
     if !open_modules {
         return stop(Code::DriverClosedModules,
                     format!("NVIDIA driver {version} runs with the closed kernel modules; desklab needs the open ones"));
     }
-    let tested = TESTED.join(", ");
-    let (level, message) = if TESTED.contains(&version) {
+    let tested = known().filter(|k| k.1).map(|k| k.0).collect::<Vec<_>>().join(", ");
+    let (level, message) = if known().any(|k| k == (version, true)) {
         (Level::Ok, format!("NVIDIA driver {version}, open kernel modules"))
-    } else if TABLES.contains(&version) {
+    } else if known().any(|k| k.0 == version) {
         (Level::Note, format!("NVIDIA driver {version} is known but not tested (tested: {tested})"))
     } else {
-        let near = TABLES.iter().rev().find(|t| parse(t) < Some(v)).unwrap_or(&TABLES[0]);
+        let near = known().rev().map(|k| k.0).find(|t| parse(t) < Some(v)).unwrap_or(oldest);
         (Level::Note, format!("NVIDIA driver {version} is not known; it is treated like {near}, and some programs \
                                in the guest may fail (tested: {tested})"))
     };
@@ -59,16 +60,12 @@ mod tests {
         assert_eq!(code(Some("595.112.07"), false), Some(Code::DriverClosedModules));
         assert_eq!(judge(Some("595.112.07"), true).0.level, Level::Ok);
         assert_eq!(judge(Some("620.73.04"), true).0.level, Level::Note);
-        assert!(judge(Some("600.10.01"), true).0.message.contains("like 595.112.07"));
+        assert!(judge(Some("600.10.01"), true).0.message.contains("like 595.112.13"));
     }
 
     #[test]
-    fn same_tables_as_the_command() {
-        let py = include_str!("../../cli/driver.py");
-        for (name, list) in [("TABLES", &TABLES[..]), ("TESTED", &TESTED[..])] {
-            let line = py.lines().find(|l| l.starts_with(&format!("{name} = "))).unwrap();
-            let theirs: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
-            assert_eq!(theirs, list, "{name}");
-        }
+    fn the_list_is_in_order() {
+        let v: Vec<_> = known().map(|k| parse(k.0).expect(k.0)).collect();
+        assert!(v.is_sorted() && known().any(|k| k.1));
     }
 }

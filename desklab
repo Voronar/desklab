@@ -1,2 +1,6 @@
 #!/bin/sh
-exec python3 -I "$(dirname "$(readlink -f "$0")")/cli/main.py" "$@"
+# The desklab command as built here (service/cli).
+root=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exe=$root/build/${DESKLAB_BUILD_TAG:+$DESKLAB_BUILD_TAG/}target-service/release/desklab
+[ -x "$exe" ] || { echo "desklab is not built yet: run scripts/build.sh" >&2; exit 1; }
+DESKLAB_ROOT=$root exec "$exe" "$@"

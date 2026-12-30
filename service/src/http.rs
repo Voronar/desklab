@@ -1,14 +1,16 @@
 //! The API of docs/api.md: HTTP and JSON on a Unix socket.
 use crate::config::Config;
 use crate::vm::{self, Guest};
+use crate::tools::{self, Progress};
 use crate::{driver, sys};
-use desklab_api::{Change, Code, Create, ErrorBody, Event, Host, Level, Problem, Start, State, Stop, Vm};
+use desklab_api::{Change, Code, Create, ErrorBody, Event, Host, Level, Problem, Start, State, Stop, Vm, Window};
 use http_body_util::{channel::Channel, combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{header, Method, Request, Response, StatusCode};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,38 +28,69 @@ const TICK: Duration = Duration::from_millis(500);
 pub struct Service {
     cfg: Config,
     /// VMs that are being started, before there is a process to see.
-    starting: Mutex<BTreeMap<String, Start>>,
+    starting: Mutex<BTreeMap<String, (Start, Progress)>>,
     /// VMs whose disk is being worked on.
     saving: Mutex<BTreeSet<String>>,
     /// Counts up when we changed something, so that clients hear at once.
     changed: watch::Sender<u64>,
     listeners: AtomicUsize,
     last_used: Mutex<Instant>,
+    /// Calls being answered, and what goes on after their answer.
+    busy: AtomicUsize,
+    /// Our program's file as it was when we started.
+    program: Option<FileId>,
 }
+
+type FileId = (u64, u64, i64);
+
+fn file_id(p: &std::path::Path) -> Option<FileId> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.dev(), m.ino(), m.mtime()))
+}
+
+/// Why `serve` came to an end.
+pub enum End {
+    Idle,
+    /// Another version of this program has taken its place on disk.
+    Updated,
+}
+
+struct Busy(Arc<Service>);
+
+impl Busy {
+    fn new(s: &Arc<Service>) -> Busy {
+        s.busy.fetch_add(1, Relaxed);
+        Busy(s.clone())
+    }
+}
+
+impl Drop for Busy { fn drop(&mut self) { self.0.busy.fetch_sub(1, Relaxed); } }
 
 impl Service {
     pub fn new(cfg: Config) -> Arc<Service> {
-        Arc::new(Service { cfg, starting: Mutex::default(), saving: Mutex::default(), changed: watch::Sender::new(0),
+        Arc::new(Service { program: file_id(&cfg.exe), busy: AtomicUsize::new(0), cfg, starting: Mutex::default(), saving: Mutex::default(), changed: watch::Sender::new(0),
                            listeners: AtomicUsize::new(0), last_used: Mutex::new(Instant::now()) })
     }
 
     fn touch(&self) { self.changed.send_modify(|n| *n += 1) }
 
     fn host(&self) -> (Host, Option<Problem>) {
-        let version = std::fs::read_to_string(&self.cfg.driver_version).ok().map(|v| v.trim().to_owned());
+        let driver_version = self.cfg.driver();
         let open = std::fs::read_to_string(&self.cfg.driver_info).is_ok_and(|t| t.contains("Open Kernel Module"));
-        let (driver, problem) = driver::judge(version.as_deref(), open);
+        let (driver, problem) = driver::judge(driver_version.as_deref(), open);
         let kvm = std::fs::File::options().read(true).write(true).open("/dev/kvm").is_ok();
         let host = Host { ready: kvm && driver.level != Level::Stop, max_running: 1, driver, kvm, cpus: sys::cpus(), memory_mib: sys::memory_mib(),
-                          disk_free_gib: free_gib(&self.cfg.disks()) };
+                          disk_free_gib: sys::free_gib(&self.cfg.disks),
+                          libraries: driver_version.as_ref().is_some_and(|v| tools::libraries(&self.cfg, v).exists()) };
         (host, problem)
     }
 
     fn vm(&self, name: &str) -> Result<Vm, Problem> {
         let mut v = Guest::current(&self.cfg, name)?.view();
-        if let Some(s) = self.starting.lock().unwrap().get(name) {
+        if let Some((s, p)) = self.starting.lock().unwrap().get(name) {
             if v.state == State::Off {
                 (v.state, v.safe, v.temporary, v.problem) = (State::Starting, s.safe, s.temporary, None);
+                v.progress = p.text.lock().unwrap().clone();
             }
         }
         if v.state == State::Off && self.saving.lock().unwrap().contains(name) { v.state = State::Saving; }
@@ -71,6 +104,8 @@ impl Service {
     fn start(self: &Arc<Self>, name: &str, req: Start) -> Result<Vm, (StatusCode, Problem)> {
         let conflict = |p| (StatusCode::CONFLICT, p);
         let g = Guest::open(&self.cfg, name, req.temporary).map_err(status)?;
+        vm::check_env(&req.env).map_err(status)?;
+        let progress = Progress::default();
         if !req.safe {
             if let Some(p) = self.host().1 { return Err(conflict(p)); }
         }
@@ -87,7 +122,7 @@ impl Service {
             if let Some(other) = vm::active(&self.cfg) {
                 return Err(conflict(if other.name == name { running(name) } else { vm::other_running(&other) }));
             }
-            starting.insert(name.into(), req.clone());
+            starting.insert(name.into(), (req.clone(), progress.clone()));
         }
         if let Ok(real) = Guest::open(&self.cfg, name, false) { real.clear_problem(); }
         self.touch();
@@ -95,8 +130,9 @@ impl Service {
         let answer = self.vm(&name).map_err(status)?;
         tokio::task::spawn_blocking(move || {
             // Clients look at the real one when nothing runs, so that is where a problem goes.
-            if let Err(p) = g.start(req.safe, req.window) {
-                if let Ok(real) = Guest::open(&me.cfg, &name, false) { real.set_problem(p); }
+            if let Err(p) = g.start(&req, &progress) {
+                if progress.cancelled() {} // as asked
+                else if let Ok(real) = Guest::open(&me.cfg, &name, false) { real.set_problem(p); }
             }
             me.starting.lock().unwrap().remove(&name);
             me.touch();
@@ -110,6 +146,12 @@ impl Service {
         if matches!(state, State::Off | State::Saving) && !g.busy() {
             return Err((StatusCode::CONFLICT, Problem::new(Code::VmOff, format!("{name} is not running"))));
         }
+        // Before its processes run there is only a download to give up.
+        let begun = self.starting.lock().unwrap().get(name).map(|(_, p)| p.clone());
+        if let Some(p) = begun.filter(|_| !g.busy()) {
+            p.cancel.store(true, Relaxed);
+            return self.vm(name).map_err(status);
+        }
         if state == State::Starting && !req.force {
             return Err((StatusCode::CONFLICT, Problem::new(Code::Invalid, format!("{name} is still starting"))
                 .offer(&[desklab_api::Action::StopForce])));
@@ -119,9 +161,11 @@ impl Service {
         }
         g.mark_stopping();
         self.touch();
+        let busy = Busy::new(self);
         let me = self.clone();
         let answer = self.vm(name).map_err(status)?;
         tokio::task::spawn_blocking(move || {
+            let _busy = busy;
             if req.force { g.kill() } else if let Err(p) = g.stop() { g.set_problem(p) }
             me.touch();
         });
@@ -157,7 +201,8 @@ impl Service {
             ["v1", "vms"] if get => Ok(json(StatusCode::OK, &self.vms())),
             ["v1", "vms"] if post => {
                 let body: Create = parse(req).await?;
-                let g = vm::create(&self.cfg, &body).map_err(status)?;
+                let cfg = self.cfg.clone();
+                let g = blocking(move || vm::create(&cfg, &body)).await.map_err(status)?;
                 self.touch();
                 Ok(json(StatusCode::CREATED, &g.view()))
             }
@@ -177,7 +222,8 @@ impl Service {
                 if state != State::Off {
                     return Err((StatusCode::CONFLICT, Problem::new(Code::VmRunning, format!("{name} is not off"))));
                 }
-                Guest::open(&self.cfg, name, false).and_then(|g| g.delete(keep)).map_err(status)?;
+                let g = Guest::open(&self.cfg, name, false).map_err(status)?;
+                blocking(move || g.delete(keep)).await.map_err(status)?;
                 self.touch();
                 Ok(json(StatusCode::OK, &serde_json::json!({})))
             }
@@ -194,14 +240,22 @@ impl Service {
                 let body = read(req).await?;
                 self.stop(name, body).map(|v| json(StatusCode::ACCEPTED, &v))
             }
-            ["v1", "vms", name, "window"] if post => {
+            ["v1", "vms", name, "window" | "screenshot"] if self.vm(name).map_err(status)?.state != State::Running =>
+                Err((StatusCode::CONFLICT, Problem::new(Code::VmOff, format!("{name} is not running")))),
+            ["v1", "vms", name, "window"] if post || method == Method::DELETE => {
                 let g = Guest::current(&self.cfg, name).map_err(status)?;
-                if self.vm(name).map_err(status)?.state != State::Running {
-                    return Err((StatusCode::CONFLICT, Problem::new(Code::VmOff, format!("{name} is not running"))));
+                if post {
+                    let body: Window = read(req).await?;
+                    vm::check_env(&body.env).and_then(|()| g.open_window(&body)).map_err(status)?;
+                } else {
+                    blocking(move || g.close_window()).await.map_err(status)?;
                 }
-                g.open_window().map_err(status)?;
                 self.touch();
                 Ok(json(StatusCode::OK, &self.vm(name).map_err(status)?))
+            }
+            ["v1", "vms", name, "screenshot"] if get => {
+                let g = Guest::current(&self.cfg, name).map_err(status)?;
+                Ok(answer(StatusCode::OK, "image/png", blocking(move || g.screenshot()).await.map_err(status)?))
             }
             ["v1", "vms", name, "logs", part] if get => {
                 if !["backend", "qemu", "viewer", "serial", "supervisor"].contains(part) {
@@ -259,17 +313,31 @@ impl Service {
             && self.starting.lock().unwrap().is_empty() && self.saving.lock().unwrap().is_empty() && vm::active(&self.cfg).is_none()
     }
 
-    /// Serves until it has been idle for a while, or is told to end. VMs go on without it.
-    pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+    /// Only between two calls and while nothing is started, stopped or saved. Those who listen
+    /// to events connect again.
+    fn updated(&self) -> bool {
+        // Not one that is still being written.
+        let complete = |m: std::fs::Metadata| m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(2)));
+        self.busy.load(Relaxed) == 0 && file_id(&self.cfg.exe).is_some_and(|f| self.program.is_some_and(|p| p != f))
+            && std::fs::metadata(&self.cfg.exe).is_ok_and(complete)
+            && self.starting.lock().unwrap().is_empty() && self.saving.lock().unwrap().is_empty()
+    }
+
+    /// Serves until it has been idle for a while, is replaced, or is told to end. VMs go on without it.
+    pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<End> {
         let me = unsafe { libc::geteuid() };
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             let stream = tokio::select! {
                 s = listener.accept() => s?.0,
-                _ = tick.tick() => { if self.idle() { return Ok(()); } continue }
-                _ = term.recv() => return Ok(()),
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = tick.tick() => {
+                    if self.updated() { return Ok(End::Updated); }
+                    if self.idle() { return Ok(End::Idle); }
+                    continue
+                }
+                _ = term.recv() => return Ok(End::Idle),
+                _ = tokio::signal::ctrl_c() => return Ok(End::Idle),
             };
             // The socket's mode keeps others out already.
             if stream.peer_cred().map(|c| c.uid()).ok() != Some(me) { continue; }
@@ -279,6 +347,7 @@ impl Service {
                     let s = service.clone();
                     async move {
                         *s.last_used.lock().unwrap() = Instant::now();
+                        let _busy = Busy::new(&s);
                         let r = s.route(req).await.unwrap_or_else(|(code, error)| json(code, &ErrorBody { error }));
                         Ok::<_, Infallible>(r)
                     }
@@ -288,6 +357,11 @@ impl Service {
             });
         }
     }
+}
+
+/// Work that waits for other processes, away from the threads that serve everyone.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, Problem> + Send + 'static) -> Result<T, Problem> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(Problem::new(Code::Internal, e.to_string())))
 }
 
 fn running(name: &str) -> Problem { Problem::new(Code::VmRunning, format!("{name} is running already")) }
@@ -335,14 +409,4 @@ fn bad(m: String) -> (StatusCode, Problem) { (StatusCode::BAD_REQUEST, Problem::
 fn event(e: &Event) -> String {
     let v = serde_json::to_value(e).unwrap();
     format!("event: {}\ndata: {}\n\n", v["event"].as_str().unwrap(), v["data"])
-}
-
-fn free_gib(dir: &std::path::Path) -> u64 {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return 0 };
-    unsafe {
-        let mut s: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(path.as_ptr(), &mut s) != 0 { return 0; }
-        (s.f_bavail as u64 * s.f_frsize as u64) >> 30
-    }
 }

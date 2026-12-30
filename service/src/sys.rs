@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -59,7 +60,7 @@ pub fn detached(cmd: &mut Command) -> &mut Command {
     unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) }
 }
 
-/// Holds a lock file, shared with cli/vm.py, until dropped.
+/// Holds a lock file until dropped.
 pub struct Lock(#[allow(dead_code)] File);
 pub fn lock(path: &Path) -> std::io::Result<Lock> { flock(path, libc::LOCK_EX) }
 /// Fails when another process holds it.
@@ -73,15 +74,15 @@ fn flock(path: &Path, how: i32) -> std::io::Result<Lock> {
 }
 
 /// One command to QEMU. It serves one client at a time, so the connection is not kept.
-pub fn qmp(socket: &Path, command: &str) -> std::io::Result<()> {
+pub fn qmp(socket: &Path, command: &str, args: Value) -> std::io::Result<()> {
     let bad = |m: String| std::io::Error::other(m);
     let mut s = UnixStream::connect(socket)?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut lines = BufReader::new(s.try_clone()?).lines();
     lines.next().transpose()?; // its greeting
-    for c in ["qmp_capabilities", command] {
-        s.write_all(format!("{}\n", json!({"execute": c})).as_bytes())?;
+    for (c, args) in [("qmp_capabilities", json!({})), (command, args)] {
+        s.write_all(format!("{}\n", json!({"execute": c, "arguments": args})).as_bytes())?;
         loop {
             let line = lines.next().ok_or_else(|| bad("QEMU closed the connection".into()))??;
             let v: Value = serde_json::from_str(&line)?;
@@ -155,4 +156,59 @@ pub fn qcow2(path: &Path) -> Option<(u64, Option<PathBuf>)> {
     f.read_exact(&mut name).ok()?;
     let name = String::from_utf8(name).ok()?;
     Some((size, Some(path.parent()?.join(name)))) // join keeps an absolute one
+}
+
+/// An 8-bit P6 image as PNG.
+pub fn ppm_to_png(ppm: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = ppm.splitn(4, |b| *b == b'\n');
+    let (kind, size, _, pixels) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let (w, h) = std::str::from_utf8(size).ok()?.split_once(' ')?;
+    let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+    if kind != b"P6" || pixels.len() != w as usize * h as usize * 3 { return None; }
+    let mut out = vec![];
+    let mut e = png::Encoder::new(&mut out, w, h);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::Fast);
+    e.write_header().ok()?.write_image_data(pixels).ok()?;
+    Some(out)
+}
+
+/// For the file system a folder is on, or will be.
+pub fn free_gib(dir: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = dir.ancestors().find(|d| d.exists()).unwrap_or(dir);
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return 0 };
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut s) != 0 { return 0; }
+        (s.f_bavail as u64 * s.f_frsize as u64) >> 30
+    }
+}
+
+/// A copy to write to. The original may be read-only, as everything in the Nix store is.
+pub fn copy_writable(from: &Path, to: &Path) -> std::io::Result<()> {
+    let new = to.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    std::fs::copy(from, &new)?;
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(new, to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_of_a_read_only_file_is_writable() {
+        let dir = std::env::temp_dir().join(format!("desklab-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a.fd"), dir.join("b.fd"));
+        std::fs::write(&from, "x").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o444)).unwrap();
+        for _ in 0..2 { copy_writable(&from, &to).unwrap(); }
+        let ok = std::fs::write(&to, "y").is_ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ok);
+    }
 }

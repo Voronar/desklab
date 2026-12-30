@@ -1,4 +1,5 @@
 //! A small blocking client: one connection per call, and one that stays open for events.
+use crate::paths::Paths;
 use crate::{Code, ErrorBody, Event, Problem};
 use serde::{de::DeserializeOwned, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,17 +21,12 @@ fn unreachable(e: impl std::fmt::Display) -> Problem {
 }
 
 impl Client {
-    /// DESKLAB_SOCKET and DESKLAB_SERVICE, or those of the repository this program was built in.
     pub fn from_env() -> Result<Client, Problem> {
-        let var = |n| std::env::var_os(n).map(PathBuf::from);
-        let exe = std::env::current_exe().map_err(unreachable)?;
-        let root = var("DESKLAB_ROOT")
-            .or_else(|| exe.ancestors().find(|p| p.join("guests").is_dir() && p.join("cli").is_dir()).map(Into::into));
-        let or = |v: Option<PathBuf>, rel: &str| v.or_else(|| Some(root.as_ref()?.join(rel)));
-        Ok(Client {
-            socket: or(var("DESKLAB_SOCKET"), "build/run/api.sock").ok_or_else(|| unreachable("set DESKLAB_SOCKET"))?,
-            service: or(var("DESKLAB_SERVICE"), "build/target-service/release/desklab-service"),
-        })
+        Ok(Client::at(&Paths::find().map_err(unreachable)?))
+    }
+
+    pub fn at(p: &Paths) -> Client {
+        Client { socket: p.socket.clone(), service: Some(p.service().into()) }
     }
 
     fn connect(&self) -> Result<UnixStream, Problem> {
@@ -70,14 +66,21 @@ impl Client {
     }
 
     fn call<T: DeserializeOwned>(&self, method: &str, path: &str, body: &[u8]) -> Result<T, Problem> {
+        serde_json::from_slice(&self.bytes(method, path, body)?).map_err(unreachable)
+    }
+
+    fn bytes(&self, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, Problem> {
         let (status, mut r) = self.send(method, path, body, Duration::from_secs(30))?;
         let mut text = vec![];
         r.read_to_end(&mut text).map_err(unreachable)?;
         if status >= 400 {
             return Err(serde_json::from_slice::<ErrorBody>(&text).map_err(unreachable)?.error);
         }
-        serde_json::from_slice(&text).map_err(unreachable)
+        Ok(text)
     }
+
+    /// For what isn't JSON: a picture or a log.
+    pub fn raw(&self, path: &str) -> Result<Vec<u8>, Problem> { self.bytes("GET", path, b"") }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Problem> { self.call("GET", path, b"") }
 

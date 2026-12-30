@@ -1,0 +1,10 @@
+[package]
+name = "desklab"
+version = "0.1.0"
+edition = "2021"
+description = "The desklab command: Linux desktops in a VM, on the host's NVIDIA GPU"
+license = "Apache-2.0"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
+desklab-api = { path = "../api" }

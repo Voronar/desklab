@@ -1,5 +1,5 @@
 [workspace]
-members = ["api"]
+members = ["api", "cli"]
 
 [package]
 name = "desklab-service"
@@ -18,8 +18,10 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 humantime = "2"
 libc = "0.2"
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
 toml_edit = "0.25"

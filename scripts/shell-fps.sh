@@ -28,11 +28,11 @@ panels='n=0; bad=0; end=$((SECONDS + '$secs')); while [ $SECONDS -lt $end ]; do
     done
   done
 done; echo "panels: $n calls, $bad failed"'
-$gssh 'cat > /tmp/wlsync && chmod +x /tmp/wlsync' < "$root/build/exp4/wlsync"
+$gssh 'cat > /tmp/wlsync && chmod +x /tmp/wlsync' < "$root/build/${DESKLAB_BUILD_TAG:+$DESKLAB_BUILD_TAG/}exp4/wlsync"
 [ "$phases" = idle ] || $gssh 'pgrep -x "dms|[.]dms-wrapped" >/dev/null' || { echo "dms is not running" >&2; exit 1; }
 $gssh "$env hyprctl dispatch 'hl.dsp.focus({ workspace = 9 })'" >/dev/null
-trap '"$root/desklab" _viewer "$vm" start >/dev/null; $gssh "$env hyprctl dispatch '\''hl.dsp.focus({ workspace = 1 })'\''" >/dev/null 2>&1 || true' EXIT
-csv=$("$root/desklab" _viewer "$vm" start "shell-$(date +%H%M%S)"); sleep 1
+trap '"$root/desklab" view "$vm" >/dev/null; $gssh "$env hyprctl dispatch '\''hl.dsp.focus({ workspace = 1 })'\''" >/dev/null 2>&1 || true' EXIT
+csv=$("$root/desklab" view "$vm" --frame-log "shell-$(date +%H%M%S)"); sleep 1
 marks=()
 phase() { # name, guest command
   local t0; t0=$(now)
@@ -50,7 +50,7 @@ for p in $phases; do
   esac
 done
 wait
-"$root/desklab" _viewer "$vm" stop
+"$root/desklab" view "$vm" --close
 python3 -I - "$csv" "${marks[@]}" <<'E'
 import csv, sys
 rows = [(int(r["t_presented"]), int(r["refresh_ns"]), int(r["t_recv"])) for r in csv.DictReader(open(sys.argv[1]))

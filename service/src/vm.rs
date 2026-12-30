@@ -1,12 +1,12 @@
 //! One VM: its settings, its files and its processes.
 //!
-//! What runs is recorded in <run dir>/state.json, the same file that cli/vm.py uses, so either
-//! can start, see and stop what the other started. Only recorded processes are ever signalled.
+//! What runs is recorded in <run dir>/state.json. Only recorded processes are ever signalled.
 use crate::config::Config;
 use crate::sys::{self, Proc};
-use desklab_api::{Action, Code, Disk, Problem, Settings, Setup, State, Vm};
+use crate::tools::{self, Progress};
+use desklab_api::{is_session_env, Action, Code, Disk, Problem, Settings, Setup, Start, State, Vm, Window};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -18,7 +18,7 @@ pub const SOCKETS: [&str; 5] = ["nvgpu.sock", "present.sock", "qmp.sock", "contr
 
 type Result<T> = std::result::Result<T, Problem>;
 
-/// guests/<name>.toml, or build/vms/<name>.toml for one made through the API
+/// guests/<name>.toml for the repository's own, vms/<name>.toml for one made through the API
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Conf {
@@ -62,9 +62,8 @@ pub struct Record {
     /// What the backend's log said about the guest; none in safe mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest: Option<desklab_api::Guest>,
-    /// What cli/vm.py may add.
-    #[serde(flatten)]
-    pub other: BTreeMap<String, Value>,
+    /// Whether it was to have a window; in safe mode that is QEMU's own.
+    pub window: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +77,7 @@ pub struct Guest {
     pub temporary: bool,
     pub home: PathBuf,
     pub run: PathBuf,
+    pub logs: PathBuf,
     pub disk: PathBuf,
 }
 
@@ -94,7 +94,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub fn names(cfg: &Config) -> Vec<String> {
-    let mut v: Vec<String> = [cfg.guests(), cfg.vms()].iter().flat_map(fs::read_dir).flatten().flatten()
+    let mut v: Vec<String> = [cfg.guests(), Some(cfg.vms.clone())].into_iter().flatten().flat_map(fs::read_dir).flatten().flatten()
         .filter_map(|e| e.file_name().to_str()?.strip_suffix(".toml").map(str::to_owned))
         .filter(|n| valid_name(n)).collect();
     v.sort();
@@ -109,19 +109,21 @@ pub fn active(cfg: &Config) -> Option<Guest> {
 
 impl Guest {
     pub fn open(cfg: &Config, name: &str, temporary: bool) -> Result<Guest> {
-        let own = cfg.vms().join(format!("{name}.toml"));
+        let own = cfg.vms.join(format!("{name}.toml"));
         let removable = own.exists();
-        let file = if removable { own } else { cfg.guests().join(format!("{name}.toml")) };
-        if !valid_name(name) || !file.exists() {
+        let file = if removable { Some(own) } else { cfg.guests().map(|g| g.join(format!("{name}.toml"))) };
+        let Some(file) = file.filter(|f| valid_name(name) && f.exists()) else {
             return Err(Problem::new(Code::NotFound, format!("there is no virtual machine '{name}'")));
-        }
+        };
         let text = fs::read_to_string(&file).map_err(|e| Problem::new(Code::Internal, format!("{}: {e}", file.display())))?;
         let conf: Conf = toml::from_str(&text)
             .map_err(|e| Problem::new(Code::Invalid, format!("{}: {}", file.display(), e.message())))?;
-        let home = cfg.run().join(name);
-        let run = if temporary { cfg.run().join(format!("{name}.test")) } else { home.clone() };
-        let disk = if temporary { run.join("throwaway.qcow2") } else { cfg.disks().join(&conf.disk) };
-        Ok(Guest { cfg: cfg.clone(), name: name.into(), conf, file, removable, temporary, home, run, disk })
+        // No VM's name has a dot.
+        let as_run = if temporary { format!("{name}.test") } else { name.to_owned() };
+        let run = cfg.run.join(&as_run);
+        let logs = cfg.logs(&as_run, &run);
+        let disk = if temporary { cfg.disks.join(format!("{as_run}.qcow2")) } else { cfg.disks.join(&conf.disk) };
+        Ok(Guest { cfg: cfg.clone(), name: name.into(), conf, file, removable, temporary, home: cfg.home(name), run, logs, disk })
     }
 
     /// The one of the two that clients see: the temporary one while it runs.
@@ -168,7 +170,7 @@ impl Guest {
     }
 
     pub fn log(&self, tag: &str, kind: &str) -> PathBuf {
-        self.run.join("logs").join(format!("{tag}.{kind}"))
+        self.logs.join(format!("{tag}.{kind}"))
     }
 
     /// Starts a program of this VM in a session of its own, and records it.
@@ -200,6 +202,7 @@ impl Guest {
         Vm {
             name: self.name.clone(),
             state,
+            progress: None,
             safe: on && r.safe,
             temporary: on && self.temporary,
             since: on.then(|| rfc3339(r.started)),
@@ -208,7 +211,7 @@ impl Guest {
             disk: self.disk_view(),
             guest: r.guest.filter(|_| state == State::Running && !r.safe),
             // In safe mode the window is QEMU's own.
-            window: alive("viewer") || qemu && r.safe && r.other.get("window") != Some(&Value::Bool(false)),
+            window: alive("viewer") || qemu && r.safe && r.window,
             removable: self.removable,
             setup: self.conf.setup,
             problem: r.problem,
@@ -216,8 +219,8 @@ impl Guest {
     }
 
     fn disk_view(&self) -> Option<Disk> {
-        let base = self.conf.base.as_ref().map(|b| self.cfg.disks().join(b));
-        let mut next = [Some(self.cfg.disks().join(&self.conf.disk)), base.clone()].into_iter().flatten().find(|p| p.exists());
+        let base = self.conf.base.as_ref().map(|b| self.cfg.disks.join(b));
+        let mut next = [Some(self.cfg.disks.join(&self.conf.disk)), base.clone()].into_iter().flatten().find(|p| p.exists());
         let (mut size, mut used) = (None, 0);
         for _ in 0..8 {
             let Some(p) = next.take() else { break };
@@ -236,19 +239,23 @@ impl Guest {
     // --- start
 
     fn prepare_run_dir(&self) -> std::io::Result<()> {
-        for d in [&self.cfg.run(), &self.home, &self.run] {
+        for d in [&self.cfg.run, &self.home, &self.run] {
             fs::create_dir_all(d)?;
             fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
         }
-        fs::create_dir_all(self.run.join("logs"))?;
+        fs::create_dir_all(&self.logs)?;
         let own = self.home.join("OVMF_VARS.fd");
         if !own.exists() {
-            fs::copy(self.cfg.ovmf("OVMF_VARS_4M.fd"), &own)?;
+            sys::copy_writable(&self.cfg.ovmf("OVMF_VARS_4M.fd"), &own)?;
         }
         if self.temporary {
-            fs::copy(own, self.run.join("OVMF_VARS.fd"))?;
+            sys::copy_writable(&own, &self.uefi_settings())?;
         }
         Ok(())
+    }
+
+    pub fn uefi_settings(&self) -> PathBuf {
+        if self.temporary { &self.run } else { &self.home }.join("OVMF_VARS.fd")
     }
 
     fn overlay(&self, on: &Path, disk: &Path) -> Result<()> {
@@ -260,9 +267,9 @@ impl Guest {
     }
 
     fn prepare_disk(&self) -> Result<()> {
-        let own = self.cfg.disks().join(&self.conf.disk);
+        let own = self.cfg.disks.join(&self.conf.disk);
         if !own.exists() {
-            let base = self.conf.base.as_ref().filter(|b| self.cfg.disks().join(b).exists())
+            let base = self.conf.base.as_ref().filter(|b| self.cfg.disks.join(b).exists())
                 .ok_or_else(|| Problem::new(Code::StartFailed, format!("{} has no disk: {} is missing", self.name, own.display())))?;
             self.overlay(Path::new(base), &own)?; // a relative name, so that the folder can move
         }
@@ -273,36 +280,27 @@ impl Guest {
         Ok(())
     }
 
-    /// The guest tools disk for the driver that runs now. Still made by cli/tools.py.
-    fn tools(&self, safe: bool) -> Result<Option<String>> {
-        let out = Command::new("python3").arg("-I").arg(self.cfg.root.join("cli/tools.py")).arg("iso")
-            .stdin(Stdio::null()).output().map_err(failed("guest tools disk"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        if out.status.success() {
-            return Ok(text.lines().last().map(str::to_owned));
-        }
-        if !safe {
-            return Err(Problem::new(Code::ToolsDiskFailed, String::from_utf8_lossy(&out.stderr).trim().to_owned())
-                .offer(&[Action::StartSafe]));
-        }
-        // Safe mode is for when things are broken: the last one made will do, or none.
-        let disks = fs::read_dir(self.cfg.root.join("build/tools")).into_iter().flatten().flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".iso"));
-        Ok(disks.max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path().display().to_string()))
-    }
-
     /// Everything between "it may start" and "QEMU runs". Takes some seconds.
-    pub fn start(&self, safe: bool, window: bool) -> Result<()> {
-        fs::create_dir_all(self.cfg.run()).map_err(failed("run folder"))?;
+    pub fn start(&self, how: &Start, progress: &Progress) -> Result<()> {
+        let Start { safe, window, .. } = *how;
+        self.prepare_run_dir().map_err(failed("run folder"))?;
+        // First, as it can take minutes, and others wait for the lock.
+        let tools = tools::for_start(&self.cfg, safe, progress)?;
         let supervisor = {
-            let _lock = sys::lock(&self.cfg.run().join("up.lock")).map_err(failed("lock"))?;
+            let _lock = sys::lock(&self.cfg.run.join("up.lock")).map_err(failed("lock"))?;
             if let Some(other) = active(&self.cfg) {
                 return Err(other_running(&other));
             }
             for p in [self.cfg.qemu(), self.cfg.backend(), self.cfg.viewer()].iter().take(if safe { 1 } else { 3 }) {
                 if !p.exists() {
-                    return Err(Problem::new(Code::StartFailed, format!("{} is missing: run scripts/build.sh", p.display())));
+                    let fix = if self.cfg.root.is_some() { "run scripts/build.sh" } else { "install desklab again" };
+                    return Err(Problem::new(Code::StartFailed, format!("{} is missing: {fix}", p.display())));
                 }
+            }
+            // QEMU stops a guest that can't write any more.
+            let free = sys::free_gib(&self.cfg.disks);
+            if free < 2 {
+                return Err(Problem::new(Code::NotEnoughDisk, format!("only {free} GiB are free in {}, where the disks grow", self.cfg.disks.display())));
             }
             if let Some(iso) = self.conf.iso.as_ref().filter(|i| fs::File::open(i).is_err()) {
                 return Err(Problem::new(Code::StartFailed, format!("the installer {iso} can't be read; take it out or choose another")));
@@ -312,17 +310,18 @@ impl Guest {
                     Problem::new(Code::StartFailed, format!("port {} is in use by another program", self.conf.port))
                 })?;
             }
-            self.prepare_run_dir().map_err(failed("run folder"))?;
+            if progress.cancelled() { return Ok(()); }
             self.prepare_disk()?;
-            let tools = self.tools(safe)?;
             let tag = sys::local_time("%m%d-%H%M%S");
             let _ = fs::remove_file(self.run.join("control.sock")); // it means "running"
             self.edit(|r| {
-                *r = Record { tag: tag.clone(), started: now(), safe, tools, ..Record::default() };
-                r.other.insert("window".into(), window.into());
+                *r = Record { tag: tag.clone(), started: now(), safe, window, tools: tools.map(|t| t.display().to_string()), ..Record::default() };
             }).map_err(failed("state file"))?;
             let mut cmd = Command::new(&self.cfg.exe);
-            cmd.args(["_run", &self.name]).env("DESKLAB_ROOT", &self.cfg.root).current_dir(&self.cfg.root);
+            cmd.args(["_run", &self.name]).env("DESKLAB_DRIVER_VERSION", &self.cfg.driver_version)
+                .env("DESKLAB_LIBRARIES_PATIENCE_MS", self.cfg.libraries_patience.as_millis().to_string()).current_dir("/");
+            if let Some(r) = &self.cfg.root { cmd.env("DESKLAB_ROOT", r); }
+            on_desktop(&mut cmd, &how.env);
             for (on, flag) in [(self.temporary, "--temporary"), (safe, "--safe"), (!window, "--no-window")] {
                 if on { cmd.arg(flag); }
             }
@@ -343,20 +342,65 @@ impl Guest {
         }))
     }
 
-    pub fn open_window(&self) -> Result<()> {
+    pub fn open_window(&self, how: &Window) -> Result<()> {
         let r = self.record();
         if r.safe || self.pid("viewer").is_some() { return Ok(()); }
-        let mut child = self.spawn("viewer", &mut self.viewer_command(&r.tag), "viewer.log")
+        let log = how.frame_log.as_deref().unwrap_or("viewer");
+        if !valid_name(log) { return Err(invalid("frame_log: 1 to 32 characters of a-z, 0-9 and -")); }
+        let mut cmd = self.viewer_command(&r.tag, log);
+        on_desktop(&mut cmd, &how.env);
+        let mut child = self.spawn("viewer", &mut cmd, "viewer.log")
             .map_err(|e| Problem::new(Code::Internal, format!("the window did not open: {e}")))?;
         std::thread::spawn(move || child.wait());
         Ok(())
     }
 
-    pub fn viewer_command(&self, tag: &str) -> Command {
+    /// The VM runs on without it.
+    pub fn close_window(&self) -> Result<()> {
+        if self.record().safe {
+            return Err(invalid(format!("{} runs in safe mode, in QEMU's own window; that one can't be closed", self.name)));
+        }
+        if let Some(p) = self.pid("viewer") { sys::end(p, libc::SIGINT, Duration::from_secs(5)); } // it then writes its frame log
+        Ok(())
+    }
+
+    /// The picture as it reaches the host, as PNG. Without the pointer, which the host draws.
+    pub fn screenshot(&self) -> Result<Vec<u8>> {
+        let fail = |why: String| Problem::new(Code::Internal, format!("no picture of {}: {}", self.name, why.trim()));
+        let file = self.run.join(format!("shot-{}.ppm", now()));
+        let taken = if self.record().safe {
+            sys::qmp(&self.run.join("control.sock"), "screendump", json!({"filename": file})).map_err(|e| fail(e.to_string()))
+        } else {
+            let take = |libraries: Option<PathBuf>| {
+                let mut c = Command::new(self.cfg.frame());
+                c.arg(self.run.join("present.sock")).arg("glance").arg(&file).stdin(Stdio::null());
+                if let Some(l) = libraries {
+                    // Before what is there: the Nix package's wrapper has other libraries in it.
+                    let mut path = l.join("lib").into_os_string();
+                    if let Some(p) = std::env::var_os("LD_LIBRARY_PATH") { path.push(":"); path.push(p); }
+                    c.env("LD_LIBRARY_PATH", path).env("VK_DRIVER_FILES", l.join("share/vulkan/icd.d/nvidia_icd.json"));
+                }
+                c.output().map_err(|e| fail(format!("{}: {e}", self.cfg.frame().display())))
+                    .and_then(|o| if o.status.success() { Ok(()) } else { Err(fail(String::from_utf8_lossy(&o.stderr).into())) })
+            };
+            // From a driver update to the next restart of the computer, the installed libraries
+            // don't fit the driver that runs. The guest's do.
+            take(None).or_else(|p| {
+                let l = self.cfg.driver().map(|v| tools::libraries(&self.cfg, &v)).filter(|l| l.is_dir());
+                l.map_or(Err(p), |l| take(Some(l)))
+            })
+        };
+        let ppm = fs::read(&file);
+        let _ = fs::remove_file(&file);
+        taken?;
+        ppm.ok().and_then(|p| sys::ppm_to_png(&p)).ok_or_else(|| fail("it can't be read".into()))
+    }
+
+    pub fn viewer_command(&self, tag: &str, frame_log: &str) -> Command {
         let mut c = Command::new(self.cfg.viewer());
         c.arg(self.run.join("present.sock")).arg("--title").arg(&self.name)
             .arg("--qmp").arg(self.run.join("qmp.sock")).arg("--agent").arg(self.run.join("agent.sock"))
-            .arg("--log").arg(self.log(tag, "viewer.csv"));
+            .arg("--log").arg(self.log(tag, &format!("{frame_log}.csv")));
         c
     }
 
@@ -365,10 +409,13 @@ impl Guest {
     /// Asks the guest to shut down and waits until the VM is off. The power button is second
     /// best: desktops ask the user then, KDE for as long as it takes and COSMIC for a minute.
     pub fn stop(&self) -> Result<()> {
+        // Started again since then, it is another run, which is none of our business.
+        let run = self.record().started;
+        let off = || !self.busy() || self.record().started != run;
         let pressed = sys::agent_shutdown(&self.run.join("agent.sock"))
-            .or_else(|_| sys::qmp(&self.run.join("control.sock"), "system_powerdown"));
-        let off = || !self.busy();
+            .or_else(|_| sys::qmp(&self.run.join("control.sock"), "system_powerdown", json!({})));
         if pressed.is_ok() && sys::wait(self.cfg.stop_patience, off) { return Ok(()); }
+        if self.record().started != run { return Ok(()); }
         if self.pid("qemu").is_none() {
             self.kill(); // only leftovers
             return Ok(());
@@ -396,6 +443,23 @@ impl Guest {
 
     pub fn mark_stopping(&self) {
         let _ = self.edit(|r| { r.stopping = Some(now()); r.problem = None; });
+    }
+}
+
+/// Makes a window of this program open where the client is.
+fn on_desktop(cmd: &mut Command, env: &BTreeMap<String, String>) {
+    if env.is_empty() { return; } // one that doesn't say: where the service was started
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(is_session_env) { cmd.env_remove(k); }
+    }
+    cmd.envs(env);
+}
+
+/// What a client sent along with a start or a window.
+pub fn check_env(env: &BTreeMap<String, String>) -> Result<()> {
+    match env.keys().find(|k| !is_session_env(k)) {
+        Some(k) => Err(invalid(format!("env: {k} is not one of those passed on; see docs/api.md"))),
+        None => Ok(()),
     }
 }
 
@@ -446,25 +510,27 @@ pub fn create(cfg: &Config, c: &desklab_api::Create) -> Result<Guest> {
     if !(8..=4096).contains(&c.disk_gib) {
         return Err(invalid("the disk: 8 to 4096 GiB"));
     }
-    for d in [cfg.vms(), cfg.disks(), cfg.run()] { fs::create_dir_all(d).map_err(internal("folder"))?; }
-    let _lock = sys::lock(&cfg.run().join("up.lock")).map_err(internal("lock"))?;
+    for d in [&cfg.vms, &cfg.disks, &cfg.run] { fs::create_dir_all(d).map_err(internal("folder"))?; }
+    let _lock = sys::lock(&cfg.run.join("up.lock")).map_err(internal("lock"))?;
     let disk = format!("{}.qcow2", c.name);
-    let path = cfg.disks().join(&disk);
+    let path = cfg.disks.join(&disk);
     // A disk without settings may be one that was kept; it is never overwritten.
-    if names(cfg).contains(&c.name) || path.exists() || cfg.disks().join(base_name(&c.name)).exists() {
+    if names(cfg).contains(&c.name) || path.exists() || cfg.disks.join(base_name(&c.name)).exists() {
         return Err(Problem::new(Code::NameTaken, format!("there is a virtual machine or a disk named {} already", c.name)));
     }
-    let run = cfg.run().join(&c.name);
+    let run = cfg.run.join(&c.name);
     if run.exists() && !run.join("state.json").exists() {
         return Err(Problem::new(Code::NameTaken, format!("{} is used for something else", run.display())));
     }
     // What an earlier one of this name left: its boot entries, its record and its SSH key.
-    for f in ["OVMF_VARS.fd", "state.json", "known_hosts"] { let _ = fs::remove_file(run.join(f)); }
+    for f in ["OVMF_VARS.fd", "state.json", "known_hosts"] {
+        for d in [&run, &cfg.home(&c.name)] { let _ = fs::remove_file(d.join(f)); }
+    }
     qemu_img(cfg, &["create", "-q", "-f", "qcow2"], &[&path], &[&format!("{}G", c.disk_gib)])?;
     let conf = Conf { disk, cpus: c.cpus, mem_gib: c.memory_mib / 1024, vram_mib: c.video_memory_mib, iso: c.iso.clone(),
                       setup: Some(Setup::Install), ..Conf::default() };
     let text = toml::to_string(&conf).map_err(|e| Problem::new(Code::Internal, e.to_string()))?;
-    if let Err(e) = save(&cfg.vms().join(format!("{}.toml", c.name)), &text) {
+    if let Err(e) = save(&cfg.vms.join(format!("{}.toml", c.name)), &text) {
         let _ = fs::remove_file(path);
         return Err(internal("settings")(e));
     }
@@ -483,6 +549,12 @@ impl Guest {
     /// Applies at the next start. Comments in the file stay.
     pub fn change(&self, c: &desklab_api::Change) -> Result<()> {
         check(c.cpus, c.memory_mib, c.video_memory_mib, c.iso.as_ref().and_then(|i| i.as_ref()))?;
+        if let Some(Some(port)) = c.ssh_port {
+            if port < 1024 { return Err(invalid("ssh_port: 1024 to 65535")); }
+            let taken = names(&self.cfg).into_iter().filter(|n| *n != self.name)
+                .find(|n| Guest::open(&self.cfg, n, false).is_ok_and(|g| g.conf.port == port));
+            if let Some(other) = taken { return Err(invalid(format!("ssh_port: {other} has {port} already"))); }
+        }
         if c.setup == Some(Some(Setup::Unknown)) { return Err(invalid("setup: install, tools, accelerate or null")); }
         self.edit_settings(|d| {
             if let Some(n) = c.cpus { d["cpus"] = toml_edit::value(n as i64); }
@@ -491,6 +563,11 @@ impl Guest {
             match &c.iso {
                 Some(Some(i)) => d["iso"] = toml_edit::value(i),
                 Some(None) => { d.remove("iso"); }
+                None => {}
+            }
+            match c.ssh_port {
+                Some(Some(n)) => d["port"] = toml_edit::value(n as i64),
+                Some(None) => { d.remove("port"); }
                 None => {}
             }
             match c.setup {
@@ -508,10 +585,10 @@ impl Guest {
         save(&self.file, &d.to_string()).map_err(internal("settings"))
     }
 
-    /// Nothing may start while a disk is replaced, neither here nor in cli/vm.py.
+    /// Nothing may start while a disk is replaced.
     fn while_off<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        fs::create_dir_all(self.cfg.run()).map_err(internal("run folder"))?;
-        let _lock = sys::lock(&self.cfg.run().join("up.lock")).map_err(internal("lock"))?;
+        fs::create_dir_all(&self.cfg.run).map_err(internal("run folder"))?;
+        let _lock = sys::lock(&self.cfg.run.join("up.lock")).map_err(internal("lock"))?;
         if Guest::current(&self.cfg, &self.name)?.busy() {
             return Err(Problem::new(Code::VmRunning, format!("{} is running", self.name)).offer(&[Action::Stop]));
         }
@@ -521,9 +598,9 @@ impl Guest {
     /// Makes the disk's present state the one to go back to.
     pub fn checkpoint(&self) -> Result<()> {
         self.while_off(|| {
-            let disk = self.cfg.disks().join(&self.conf.disk);
+            let disk = self.cfg.disks.join(&self.conf.disk);
             if !disk.exists() { return Ok(()); } // nothing has changed since the last one
-            match self.conf.base.as_ref().map(|b| self.cfg.disks().join(b)).filter(|b| b.exists()) {
+            match self.conf.base.as_ref().map(|b| self.cfg.disks.join(b)).filter(|b| b.exists()) {
                 // Until the overlay is gone it has everything, so an interruption loses nothing.
                 Some(_) => {
                     qemu_img(&self.cfg, &["commit", "-q", "-d"], &[&disk], &[])?;
@@ -531,7 +608,7 @@ impl Guest {
                 }
                 None => {
                     let base = base_name(&self.name);
-                    let to = self.cfg.disks().join(&base);
+                    let to = self.cfg.disks.join(&base);
                     if to.exists() { return Err(Problem::new(Code::Internal, format!("{} is in the way", to.display()))); }
                     // The settings first: a disk that is missing is made again from its base.
                     self.edit_settings(|d| d["base"] = toml_edit::value(&base))?;
@@ -545,12 +622,11 @@ impl Guest {
     /// Throws away everything since then.
     pub fn reset(&self) -> Result<()> {
         self.while_off(|| {
-            if !self.conf.base.as_ref().is_some_and(|b| self.cfg.disks().join(b).exists()) {
+            if !self.conf.base.as_ref().is_some_and(|b| self.cfg.disks.join(b).exists()) {
                 return Err(invalid(format!("{} has no saved state to go back to", self.name)));
             }
-            let disk = self.cfg.disks().join(&self.conf.disk);
+            let disk = self.cfg.disks.join(&self.conf.disk);
             if disk.exists() { fs::remove_file(disk).map_err(internal("disk"))?; }
-            let _ = fs::remove_file(self.home.join("driver")); // as `desklab reset` does
             self.prepare_disk()
         })
     }
@@ -559,15 +635,18 @@ impl Guest {
         if !self.removable {
             return Err(invalid(format!("{} belongs to the repository; it can't be deleted here", self.name)));
         }
+        let temporary = Guest::open(&self.cfg, &self.name, true);
         self.while_off(|| {
             // The settings first: without them it is gone, and what is left is only space.
             fs::remove_file(&self.file).map_err(internal("settings"))?;
             if !keep_disk {
                 for d in [Some(&self.conf.disk), self.conf.base.as_ref()].into_iter().flatten() {
-                    let _ = fs::remove_file(self.cfg.disks().join(d));
+                    let _ = fs::remove_file(self.cfg.disks.join(d));
                 }
             }
-            for d in [&self.home, &self.cfg.run().join(format!("{}.test", self.name))] { let _ = fs::remove_dir_all(d); }
+            for g in [Some(self), temporary.as_ref().ok()].into_iter().flatten() {
+                for d in [&g.home, &g.run, &g.logs] { let _ = fs::remove_dir_all(d); }
+            }
             Ok(())
         })
     }

@@ -1,5 +1,6 @@
 //! `desklab-service _run <name>`: owns one VM's processes until QEMU exits, whatever happens to
 //! the service. It starts them, notices when one fails, and stops the rest.
+use crate::tools::SERIAL;
 use crate::sys;
 use crate::vm::{Guest, SOCKETS};
 use desklab_api::{Action, Code, Problem};
@@ -11,9 +12,6 @@ use std::time::{Duration, Instant};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: i32) { STOP.store(true, Relaxed) }
-
-/// How the guest finds the guest tools disk (cli/tools.py).
-const TOOLS_SERIAL: &str = "desklab-tools";
 
 pub fn run(g: &Guest, safe: bool, window: bool) -> i32 {
     for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -60,12 +58,22 @@ fn stop(child: &mut Child, sig: i32) {
     }
 }
 
-/// Reads in the backend's log how far the guest has come, until it has come all the way.
-struct Reports { log: Option<fs::File>, text: Vec<u8>, seen: desklab_api::Guest }
+/// What the backend's log says about the guest. The guest has a hand in some of these lines,
+/// so only numbers are taken from them.
+struct Reports {
+    log: Option<fs::File>,
+    text: Vec<u8>,
+    seen: desklab_api::Guest,
+    host: Option<String>,
+    /// Since when programs there use only libraries of another release.
+    wrong: Option<Instant>,
+    protocol: Option<(u32, u32)>,
+}
 
 impl Reports {
-    fn new(log: &std::path::Path) -> Reports {
-        Reports { log: fs::File::open(log).ok(), text: vec![], seen: desklab_api::Guest { first_frame: Some(false), ..Default::default() } }
+    fn new(log: &std::path::Path, host: Option<String>) -> Reports {
+        let seen = desklab_api::Guest { first_frame: Some(false), ..Default::default() };
+        Reports { log: fs::File::open(log).ok(), text: vec![], seen, host, wrong: None, protocol: None }
     }
 
     /// Whether there is news.
@@ -74,14 +82,54 @@ impl Reports {
         let _ = f.read_to_end(&mut self.text);
         let Some(end) = self.text.iter().rposition(|b| *b == b'\n') else { return false };
         let lines: Vec<u8> = self.text.drain(..=end).collect();
-        let lines = String::from_utf8_lossy(&lines);
         let before = self.seen.clone();
-        // The module asks for the driver's files as it loads; a desktop's first frame makes
-        // the backend hand its buffer to the viewer.
-        self.seen.module |= lines.contains("] GET_PROC_FILES: ");
-        if lines.contains("] present: exported owner ") { self.seen.first_frame = Some(true); }
-        if self.seen.first_frame == Some(true) { self.log = None; }
+        for line in String::from_utf8_lossy(&lines).lines() { self.line(line); }
         self.seen != before
+    }
+
+    fn line(&mut self, line: &str) {
+        let after = |what: &str| line.split_once(what).map(|(_, rest)| rest);
+        // The module asks for the driver's files as it loads; a desktop's first frame makes
+        // the backend export its buffer for the viewer.
+        if after("] GET_PROC_FILES: ").is_some() {
+            self.seen.module = true;
+        } else if after("] present: exported owner ").is_some() {
+            self.seen.first_frame = Some(true);
+        } else if let Some((theirs, ours)) = after("] guest driver: protocol ").and_then(|t| t.split_once(", ours is ")) {
+            if let (Ok(theirs), Ok(ours)) = (theirs.parse(), ours.trim().parse()) {
+                self.seen.protocol = Some(theirs);
+                self.protocol = Some((theirs, ours));
+            }
+        } else if let Some(v) = after("] guest libraries: NVIDIA ").map(str::trim)
+            .filter(|v| v.len() < 20 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
+            // One program may bring its own, as in a container. What counts is whether the
+            // host's release is there at all.
+            if self.host.as_deref() == Some(v) {
+                self.wrong = None;
+            } else if self.seen.libraries.is_some() && self.seen.libraries == self.host {
+                return;
+            } else {
+                self.wrong.get_or_insert_with(Instant::now);
+            }
+            self.seen.libraries = Some(v.to_owned());
+        }
+    }
+
+    /// What keeps the guest from using the GPU, once.
+    fn problem(&mut self, name: &str, patience: Duration) -> Option<Problem> {
+        if let Some((theirs, ours)) = self.protocol.take().filter(|(t, o)| t != o) {
+            return Some(Problem::new(Code::ProtocolMismatch, format!("{name}'s guest tools are {} than desklab (protocol {theirs}, not {ours}). \
+                The guest builds the new ones by itself: wait two minutes, then shut it down and start it again. If this comes back, \
+                start it in safe mode and run the installer on the disk DESKLAB", if theirs < ours { "older" } else { "newer" })).offer(&[Action::Stop]));
+        }
+        if self.wrong.is_some_and(|t| t.elapsed() > patience) {
+            self.wrong = None;
+            let (have, want) = (self.seen.libraries.as_deref().unwrap_or("?"), self.host.as_deref().unwrap_or("?"));
+            return Some(Problem::new(Code::LibrariesMismatch, format!("{name} has the libraries of NVIDIA {have}, but this computer runs \
+                {want}, so its desktop can't use the GPU and the window may stay black. Shut it down, start it in safe mode and run the \
+                installer on the disk DESKLAB there")).offer(&[Action::Stop]));
+        }
+        None
     }
 }
 
@@ -99,11 +147,11 @@ fn supervise(g: &Guest, safe: bool, window: bool, children: &mut Vec<(&'static s
         start(g, "backend", &mut c, &["nvgpu.sock", "present.sock"], children)?;
     }
     // Before QEMU: a client that sees the VM run sees this too.
-    let mut reports = (!safe).then(|| Reports::new(&g.log(&rec.tag, "backend.log")));
+    let mut reports = (!safe).then(|| Reports::new(&g.log(&rec.tag, "backend.log"), g.cfg.driver()));
     if let Some(r) = &reports { let _ = g.edit(|rec| rec.guest = Some(r.seen.clone())); }
     start(g, "qemu", &mut qemu(g, safe, window, &rec), &["qmp.sock", "control.sock"], children)?;
     if window && !safe {
-        match g.spawn("viewer", &mut g.viewer_command(&rec.tag), "viewer.log") {
+        match g.spawn("viewer", &mut g.viewer_command(&rec.tag, "viewer"), "viewer.log") {
             Ok(c) => children.push(("viewer", c)),
             Err(e) => println!("viewer: {e}"), // the VM runs; the window can be opened again
         }
@@ -132,6 +180,7 @@ fn supervise(g: &Guest, safe: bool, window: bool, children: &mut Vec<(&'static s
         if STOP.load(Relaxed) { return Ok(()); }
         if let Some(r) = reports.as_mut() {
             if r.read() { let _ = g.edit(|rec| rec.guest = Some(r.seen.clone())); }
+            if let Some(p) = r.problem(&g.name, g.cfg.libraries_patience) { g.set_problem(p); }
         }
         // At a normal end the backend goes a moment before QEMU.
         if lost.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -170,13 +219,14 @@ fn option(value: &str) -> String { value.replace(',', ",,") }
 fn qemu(g: &Guest, safe: bool, window: bool, rec: &crate::vm::Record) -> Command {
     let run = g.run.display();
     let mut c = Command::new(g.cfg.qemu());
+    if let Some(d) = g.cfg.qemu_data() { c.arg("-L").arg(d); }
     let mem = format!("{}G", g.conf.mem_gib);
     c.arg("-name").arg(format!("desklab-{}", g.name))
         .args(["-machine", "q35,memory-backend=mem", "-accel", "kvm,honor-guest-pat=on", "-cpu", "host"])
         .args(["-smp", &g.conf.cpus.to_string(), "-m", &mem])
         .arg("-object").arg(format!("memory-backend-memfd,id=mem,size={mem},share=on"))
-        .arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", g.cfg.ovmf("OVMF_CODE_4M.fd").display()))
-        .arg("-drive").arg(format!("if=pflash,format=raw,file={run}/OVMF_VARS.fd"))
+        .arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", option(&g.cfg.ovmf("OVMF_CODE_4M.fd").display().to_string())))
+        .arg("-drive").arg(format!("if=pflash,format=raw,file={}", option(&g.uefi_settings().display().to_string())))
         .args(["-vga", "none"]);
     if safe {
         // Closing the window would cut the guest's power, so it does nothing. Zooming would keep
@@ -209,8 +259,8 @@ fn qemu(g: &Guest, safe: bool, window: bool, rec: &crate::vm::Record) -> Command
             .args(["-device", "ide-cd,bus=ide.1,drive=iso,bootindex=2"]);
     }
     if let Some(iso) = &rec.tools {
-        c.arg("-drive").arg(format!("if=none,id=tools,file={iso},format=raw,media=cdrom,readonly=on"))
-            .arg("-device").arg(format!("ide-cd,drive=tools,serial={TOOLS_SERIAL}"));
+        c.arg("-drive").arg(format!("if=none,id=tools,file={},format=raw,media=cdrom,readonly=on", option(iso)))
+            .arg("-device").arg(format!("ide-cd,drive=tools,serial={SERIAL}"));
     }
     // One client each: the viewer holds qmp.sock for input, control.sock is ours.
     for s in ["qmp.sock", "control.sock"] {

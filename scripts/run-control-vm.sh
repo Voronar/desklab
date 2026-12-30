@@ -24,7 +24,7 @@ run="$root/build/run/$(basename "$disk" .qcow2)"
 mkdir -p "$run"
 
 # Writable UEFI vars per VM.
-[ -f "$run/OVMF_VARS.fd" ] || cp /usr/share/OVMF/OVMF_VARS_4M.fd "$run/OVMF_VARS.fd"
+[ -f "$run/OVMF_VARS.fd" ] || cp "${DESKLAB_OVMF:-/usr/share/OVMF}/OVMF_VARS_4M.fd" "$run/OVMF_VARS.fd"
 
 case "$mode" in
   venus) gpu="virtio-vga-gl,hostmem=4G,blob=on,venus=on" ;;
@@ -50,7 +50,7 @@ args=(
   # Venus needs shared host memory for blob resources.
   -object memory-backend-memfd,id=mem,size=8G,share=on
   -numa node,memdev=mem
-  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd
+  -drive if=pflash,format=raw,readonly=on,file="${DESKLAB_OVMF:-/usr/share/OVMF}/OVMF_CODE_4M.fd"
   -drive if=pflash,format=raw,file="$run/OVMF_VARS.fd"
   -device "$gpu"
   -display "gtk,gl=$([ "$mode" = safe ] && echo off || echo on),show-cursor=on"
@@ -69,7 +69,7 @@ if [ -n "${SSHKEY:-}" ]; then
   args+=(-smbios "type=11,value=io.systemd.credential.binary:tmpfiles.extra=$cred")
 fi
 if [ -n "${TOOLS:-}" ]; then
-  tools=$(python3 -I "$root/cli/tools.py" iso)
+  tools=$("$root/build/${DESKLAB_BUILD_TAG:+$DESKLAB_BUILD_TAG/}target-service/release/desklab-service" tools iso)
   args+=(-drive if=none,id=tools,file="$tools",format=raw,media=cdrom,readonly=on -device ide-cd,drive=tools,serial=desklab-tools)
 fi
 [ -n "${SEED:-}" ] && args+=(-drive file="$SEED",if=virtio,format=raw,readonly=on)

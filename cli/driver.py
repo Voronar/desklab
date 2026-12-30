@@ -1,14 +1,15 @@
-"""Which NVIDIA drivers a guest can use. `python3 -I cli/driver.py` checks this computer's
-(scripts/check-host.sh does)."""
+"""Which NVIDIA drivers a guest can use, for scripts that run before anything is built:
+`python3 -I cli/driver.py` checks this computer's (scripts/check-host.sh does). The service has
+the same rules in service/src/driver.rs."""
 import re
 import sys
 from pathlib import Path
 
-# Releases the backend and the guest module have tables of their own for; another one gets the
-# nearest older one's. A unit test compares this with the module's source.
-TABLES = ("535.129.03", "580.178.04", "595.71.05", "595.104.02", "595.112.07", "615.71.09", "620.73.04")
-# Those the full tests passed on, with all guests.
-TESTED = ("595.112.07",)
+# The list that the service has built in: (release, tested) with tables of their own.
+_LIST = Path(__file__).resolve().parent.parent / "service/drivers.txt"
+_ROWS = [x.split() for x in _LIST.read_text().splitlines() if x.strip() and not x.startswith("#")]
+TABLES = tuple(r[0] for r in _ROWS)
+TESTED = tuple(r[0] for r in _ROWS if r[1:] == ["tested"])
 
 
 def running():

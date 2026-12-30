@@ -4,4 +4,5 @@ pub mod driver;
 pub mod http;
 pub mod supervisor;
 pub mod sys;
+pub mod tools;
 pub mod vm;

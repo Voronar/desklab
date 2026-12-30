@@ -10,5 +10,5 @@ mkdir "$st/driver"
 tar -C "$root/upstream/virtio-nvgpu/driver" --exclude='*.o' --exclude='*.ko' --exclude='*.mod*' \
   --exclude='.*.cmd' --exclude='Module.symvers' --exclude='modules.order' -cf - . | tar -C "$st/driver" -xf -
 # So that `desklab test` can tell which source the guest's module is from.
-python3 -I "$root/cli/tools.py" module > "$st/driver/DESKLAB_ID"
+"$root/build/${DESKLAB_BUILD_TAG:+$DESKLAB_BUILD_TAG/}target-service/release/desklab-service" tools module > "$st/driver/DESKLAB_ID"
 tar -C "$st" --owner=0 --group=0 --sort=name -cf - .

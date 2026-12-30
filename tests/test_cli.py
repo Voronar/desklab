@@ -3,7 +3,7 @@ import re
 import struct
 import subprocess
 import sys
-import tempfile
+
 import unittest
 import zlib
 from pathlib import Path
@@ -12,8 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cli"))
 import checks  # noqa: E402
 import driver  # noqa: E402
-import tools  # noqa: E402
-import vm  # noqa: E402
+import guest  # noqa: E402
 
 
 def png(width, height, pixel):
@@ -26,28 +25,22 @@ def png(width, height, pixel):
 
 class Guests(unittest.TestCase):
     def test_every_guest_file_is_complete_and_ports_differ(self):
-        ports = [vm.Guest(n).conf["port"] for n in vm.names()]
+        confs = [guest.Guest(n).conf for n in guest.names()]
+        ports = [c["port"] for c in confs]
         self.assertEqual(len(ports), len(set(ports)))
         self.assertNotIn(2222, ports)  # the installers' port
-        for n in vm.names():
-            self.assertLessEqual(set(vm.Guest(n).conf), set(vm.DEFAULTS) | {"disk", "port"}, n)
+        for c in confs:
+            self.assertLessEqual(set(c), {"disk", "base", "port", "nixos", "cpus", "mem_gib", "vram_mib", "caps", "iso"})
+            self.assertIn("disk", c)
 
     def test_unknown_guest(self):
-        with self.assertRaises(vm.Error):
-            vm.Guest("nope")
+        with self.assertRaises(guest.Error):
+            guest.Guest("nope")
 
-    def test_a_recorded_pid_must_be_the_same_process(self):
-        import os
-        with tempfile.TemporaryDirectory() as d:
-            g = vm.Guest(vm.names()[0])
-            g.run = Path(d)
-            g.state_file = g.run / "state.json"
-            self.assertIsNone(g.pid("qemu"))
-            g.record("qemu", os.getpid())
-            self.assertEqual(g.pid("qemu"), os.getpid())
-            with g._edit_state() as s:
-                s["procs"]["qemu"][1] += 1  # same pid, other start time: a reused pid
-            self.assertIsNone(g.pid("qemu"))
+    def test_what_a_window_needs_is_what_the_service_takes(self):
+        rust = (guest.ROOT / "service/api/src/lib.rs").read_text()
+        theirs = re.findall(r'"(\w+)"', re.search(r"SESSION_ENV: \[&str; \d+\] = \[(.*?)\]", rust, re.S)[1])
+        self.assertLessEqual(set(guest.SESSION_ENV), set(theirs))
 
 
 class Driver(unittest.TestCase):
@@ -56,7 +49,7 @@ class Driver(unittest.TestCase):
                 ("595.112.07", True, "ok", "595.112.07"),
                 ("595.112.07", False, "stop", "closed"),
                 ("620.73.04", True, "note", "not tested"),
-                ("595.120.01", True, "note", "like 595.112.07"),
+                ("595.120.01", True, "note", "like 595.112.13"),
                 ("630.10.01", True, "note", "like 620.73.04"),
                 ("470.0.0", True, "stop", "too old"),
                 ("570.169", True, "stop", "three numbers"),
@@ -66,61 +59,35 @@ class Driver(unittest.TestCase):
             self.assertIn(words, got[1])
 
     def test_known_drivers_are_those_with_tables(self):
-        source = vm.ROOT / "upstream/virtio-nvgpu/driver/nvgpu_rmctrl.h"
+        source = guest.ROOT / "upstream/virtio-nvgpu/driver/nvgpu_rmctrl.h"
         if not source.exists():
             self.skipTest("no upstream sources here")
         rows = re.findall(r"^\tNVGPU_RMCTRL_TABLE\((\d+), (\d+), (\d+),", source.read_text(), re.M)
         self.assertEqual([tuple(map(int, r)) for r in rows], [driver.parse(v) for v in driver.TABLES])
         self.assertLessEqual(set(driver.TESTED), set(driver.TABLES))
 
-    def test_an_unusable_driver_stops_the_start_and_names_safe_mode(self):
-        with (mock.patch.object(driver, "host", return_value=("stop", "too old")),
-              mock.patch.object(vm.Path, "exists", return_value=True),
-              self.assertRaisesRegex(vm.Error, "too old.*\n.*up --safe pop")):
-            vm.Guest("pop").up()
 
-    def problem(self, name, answer, code=0):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(driver, "running", return_value="595.112.07"):
-            g = vm.Guest(name)
-            g.home = Path(d)
-            g.ssh = lambda *_, **__: mock.Mock(returncode=code, stdout=answer)
-            return g.driver_problem(), g.last_driver()
-
-    def test_the_guests_libraries_against_the_host(self):
-        self.assertEqual(self.problem("pop", "595.112.07\n"), (None, "595.112.07"))
-        self.assertEqual(self.problem("pop", "", 255), (None, None))
-        text, last = self.problem("pop", "595.104.02\n")
-        self.assertEqual(last, "595.104.02")
-        self.assertIn("NVIDIA 595.104.02, but the host runs 595.112.07", text)
-        self.assertIn("up --safe pop", text)
-        self.assertIn("desklab switch nixos", self.problem("nixos", "595.104.02\n")[0])
-        self.assertIn("no guest tools", self.problem("pop", "")[0])
+INSTALLER = guest.ROOT / "guest-tools"
 
 
 class Tools(unittest.TestCase):
     def test_scripts_parse(self):
         for name in ("install", "boot"):
-            p = subprocess.run(["bash", "-n", tools.GUEST / name], capture_output=True, text=True)
+            p = subprocess.run(["bash", "-n", INSTALLER / name], capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_both_sides_use_the_same_serial(self):
-        text = (tools.GUEST / "install").read_text()
-        self.assertEqual(set(re.findall(r"QEMU_DVD-ROM_([\w-]+)", text)), {tools.SERIAL})
+        text = (INSTALLER / "install").read_text()
+        self.assertEqual(set(re.findall(r"QEMU_DVD-ROM_([\w-]+)", text)), {re.search(r'SERIAL: &str = "([^"]+)"', (guest.ROOT / "service/src/tools.rs").read_text())[1]})
 
     def test_the_distros_driver_packages_are_recognised(self):
-        pattern = re.search(r"grep -E '(\^\(lib\)\?nvidia[^']+)'", (tools.GUEST / "install").read_text())[1]
+        pattern = re.search(r"grep -E '(\^\(lib\)\?nvidia[^']+)'", (INSTALLER / "install").read_text())[1]
         for name in ("libnvidia-gl-595:amd64", "nvidia-dkms-620-open:amd64", "nvidia-kernel-source-620-open:amd64",
                      "nvidia-driver-580-server-open:amd64", "nvidia-firmware-595-595.104.02:amd64",
                      "xserver-xorg-video-nvidia-595:amd64"):
             self.assertRegex(name, pattern)
         for name in ("libnvidia-egl-wayland1:amd64", "nvidia-settings:amd64", "libnvidia-egl-gbm1:amd64"):
             self.assertNotRegex(name, pattern)
-
-    def test_build_leftovers_dont_count_as_source(self):
-        with tempfile.TemporaryDirectory() as d:
-            for n in ("a.c", "a.o", "a.ko", "a.mod.c", ".a.o.cmd", "Module.symvers"):
-                Path(d, n).write_text("x")
-            self.assertEqual([p.name for p in tools._files(Path(d))], ["a.c"])
 
 
 class Checks(unittest.TestCase):
@@ -147,9 +114,13 @@ class Checks(unittest.TestCase):
         with self.assertRaises(checks.Failed):
             checks.frame_stats(rows[:50])
 
-    def test_ppm_to_png(self):
-        ppm = b"P6\n80 80\n255\n" + bytes(80 * 80 * 3)
-        self.assertEqual(checks.png_colours(vm.ppm_to_png(ppm)), (80, 80, 1))
+    def test_performance_gate(self):
+        good = {"panel_hz": 120, "panel_fps": 119.9, "host_fps": 120.0, "guest_steady_p50_ms": 12, "host_steady_p50_ms": 8,
+                "guest_sporadic_p50_ms": 14, "host_sporadic_p50_ms": 7}
+        self.assertEqual(checks.gate(good), [])
+        self.assertEqual(len(checks.gate(good | {"panel_fps": 115.0})), 1)
+        self.assertEqual(checks.gate(good | {"panel_fps": 115.0, "host_fps": 115.0}), [])  # the host is no better
+        self.assertEqual(len(checks.gate(good | {"guest_sporadic_p50_ms": 15.4})), 1)
 
     def test_png_colours(self):
         self.assertEqual(checks.png_colours(png(80, 80, lambda x, y: b"\0\0\0")), (80, 80, 1))

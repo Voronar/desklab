@@ -11,8 +11,10 @@ Guests run on a throwaway overlay. A check is a function that returns a short de
 The viewer's window opens on a desktop of its own that nobody sees (private_screen); only
 perf, which measures the real panel, opens it on yours.
 """
+import argparse
 import concurrent.futures as cf
 import contextlib
+import functools
 import json
 import os
 import re
@@ -20,18 +22,21 @@ import shutil
 import signal
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 import zlib
+from pathlib import Path
 
-import tools
-import vm
-from vm import BUILD, ROOT, SESSION, Error, Guest
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import driver  # noqa: E402
+import guest  # noqa: E402
+from guest import BUILD, BUILT, ROOT, SERVICE, SESSION, Error, Guest  # noqa: E402
 
 RESULTS = BUILD / "results/tests"
-TOOLS = {"dlp-check": BUILD / "exp2/dlp-check", "presenter": BUILD / "exp2/presenter",
-         "wlsync": BUILD / "exp4/wlsync"}
+TOOLS = {"dlp-check": BUILT / "exp2/dlp-check", "presenter": BUILT / "exp2/presenter",
+         "wlsync": BUILT / "exp4/wlsync", "wlsync-host": BUILT / "exp4/wlsync-host"}
 
 
 class Failed(Exception):
@@ -74,21 +79,21 @@ def _cargo(cwd, *args, extra=(), release=True):
 
 
 def q_backend(extra=()):
-    return _cargo(ROOT / "upstream/virtio-nvgpu", "--features", "vhost-user", "--target-dir", BUILD / "target", extra=extra)
+    return _cargo(ROOT / "upstream/virtio-nvgpu", "--features", "vhost-user", "--target-dir", BUILT / "target", extra=extra)
 
 
 def q_viewer(extra=()):
-    return _cargo(ROOT / "viewer", "--target-dir", BUILD / "target-viewer", extra=extra)
+    return _cargo(ROOT / "viewer", "--target-dir", BUILT / "target-viewer", extra=extra)
 
 
 def q_service(extra=()):
     """The service with stand-ins for QEMU, the backend and the viewer."""
-    return _cargo(ROOT / "service", "--workspace", "--target-dir", BUILD / "target-service", extra=extra)
+    return _cargo(ROOT / "service", "--workspace", "--target-dir", BUILT / "target-service", extra=extra)
 
 
 def q_manager(extra=()):
     """Clicks in its window, without a screen. Not optimised: GPUI takes minutes to build."""
-    return _cargo(ROOT / "manager", "--target-dir", BUILD / "target-manager", extra=extra, release=False)
+    return _cargo(ROOT / "manager", "--target-dir", BUILT / "target-manager", extra=extra, release=False)
 
 
 def q_formats():
@@ -164,8 +169,20 @@ def g_driver(g):
     got = g.ssh("cat /var/lib/desklab/host-driver-version /opt/desklab/host-driver-version 2>/dev/null | head -1").stdout.strip()
     need(got == want, f"the guest has NVIDIA {got or 'nothing'}, the host {want}")
     g.ssh("test -c /dev/nvidia0 && test -c /dev/dri/renderD128 && grep -q ^virtio_gpu_nv /proc/modules")
-    need(module_of(g) == tools.module_id(), f"its module is from source {module_of(g) or 'unknown'}, ours is {tools.module_id()}")
+    need(module_of(g) == module_id(), f"its module is from source {module_of(g) or 'unknown'}, ours is {module_id()}")
+    seen = g.vm()["guest"]
+    need(seen["module"] and seen["protocol"], f"the service doesn't see its module: {seen}")
+    need(seen["libraries"] == want, f"the service sees NVIDIA {seen['libraries']} in it, the host has {want}")
     return f"NVIDIA {got}, kernel {g.ssh('uname -r').stdout.strip()}, module {module_of(g)}"
+
+
+@functools.cache
+def module_id():
+    """Which source we have; a guest should have a module of it."""
+    p = sh(SERVICE, "tools", "module")
+    if p.returncode:
+        raise Error(p.stderr.strip())
+    return p.stdout.strip()
 
 
 def module_of(g):
@@ -175,10 +192,10 @@ def module_of(g):
 
 def update_module(name):
     """Bring a real guest's module up to date, so that throwaway copies start with it."""
-    g, want = Guest(name), tools.module_id()
-    g.up(viewer=False)
+    g, want = Guest(name), module_id()
+    g.up(window=False)
     try:
-        if not g.conf["nixos"]:
+        if not g.conf.get("nixos"):
             need(module_of(g), f"{name} has no guest tools from the disk: desklab up --safe {name}, then run its installer")
             # Its boot service has started the build already.
             t0 = time.monotonic()
@@ -200,7 +217,7 @@ def start(g, safe=False):
     """Start a throwaway copy with the current module. A copy with an older one would build the
     new one behind the test's back and lose it again."""
     took = g.up(safe=safe)
-    if not safe and module_of(g) != tools.module_id():
+    if not safe and module_of(g) != module_id():
         g.down(force=True)
         update_module(g.name)
         took = g.up()
@@ -231,9 +248,7 @@ while time.time() < end and not {"key", "pointer"} <= seen:
             if t == 3 and c in (0, 1): seen.add("pointer")
 print(*sorted(seen))
 '''
-    args = g.ssh_args()
-    args[1:1] = ["-o", "BatchMode=yes"]
-    p = subprocess.Popen([*args, "sudo $(command -v python3) -c " + _quote(listen)], stdin=subprocess.DEVNULL,
+    p = subprocess.Popen([*g.ssh_args(), "sudo $(command -v python3) -c " + _quote(listen)], stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     first = p.stdout.readline().strip()
     if first != "ready":
@@ -317,7 +332,7 @@ def png_colours(data):
 
 def g_picture(g):
     path = g.results / f"{g.name}.png"
-    vm.screenshot(g, path)
+    path.write_bytes(g.screenshot())
     w, h, n = png_colours(path.read_bytes())
     need(n >= 8, f"{w}x{h} with only {n} colours: a blank screen? {path}")
     return f"{w}x{h}, {n} colours sampled"
@@ -447,7 +462,7 @@ def g_viewer_restart(g):
     for i in range(3):
         g.stop_viewer()
         time.sleep(0.5)
-        g.start_viewer(f"restart{i}.csv")
+        g.start_viewer(f"restart{i}")
         time.sleep(2.5)
         g.stop_viewer()
         counts.append(len(viewer_rows(g.log(f"restart{i}.csv"))))
@@ -470,13 +485,13 @@ def g_hidden(g):
     _wlsync(g, "FULL=1 ITER=400", 25)
     try:
         g.stop_viewer()
-        g.start_viewer("hidden.csv", {"DLP_NO_CALLBACKS": "1"})
+        g.start_viewer("hidden", {"DLP_NO_CALLBACKS": "1"})
         time.sleep(1.5)
         a = kms_stats(g)
         time.sleep(5)
         b = kms_stats(g)
         g.stop_viewer()
-        g.start_viewer("shown.csv")
+        g.start_viewer("shown")
         time.sleep(2.5)
         g.stop_viewer()
     finally:
@@ -534,7 +549,7 @@ def g_reboot(g):
     g.ssh("sudo systemctl reboot", timeout=10, check=False)
     t0 = time.monotonic()
     while time.monotonic() - t0 < 60:
-        need(g.running(), "QEMU exited: " + g._tail("qemu.log"))
+        need(g.running(), "QEMU exited: " + g.tail("qemu.log"))
         p = g.ssh("cat /proc/sys/kernel/random/boot_id", timeout=5, check=False)
         if p.returncode == 0 and p.stdout != boot:
             break
@@ -558,7 +573,7 @@ def g_hard_reset(g, times=2):
             q.cmd("system_reset")
         t0 = time.monotonic()
         while time.monotonic() - t0 < 60:
-            need(g.running(), "QEMU exited: " + g._tail("qemu.log"))
+            need(g.running(), "QEMU exited: " + g.tail("qemu.log"))
             p = g.ssh("cat /proc/sys/kernel/random/boot_id", timeout=5, check=False)
             if p.returncode == 0 and p.stdout != boot:
                 break
@@ -605,12 +620,12 @@ def g_logs(g):
 def g_shutdown(g):
     t0 = time.monotonic()
     try:
-        g.down(timeout=30)
+        g.down()
     except Error as e:
         raise Failed(str(e)) from None
     took = time.monotonic() - t0
-    end = g._tail("supervisor.log", 1).strip()
-    need(end == "qemu exit 0", f"QEMU ended with: {end or 'nothing'}")
+    end = g.tail("supervisor.log", 1).strip()
+    need(end == "qemu: exit status: 0", f"QEMU ended with: {end or 'nothing'}")
     return f"clean, {took:.0f} s"
 
 
@@ -668,7 +683,7 @@ def p_perf(g):
     m, host = {}, {}
     for name, env in (("steady", "FULL=1 ITER=400 SECS=12"), ("sporadic", "FULL=1 ITER=1 GAP_MS=200 SECS=10")):
         g.stop_viewer()
-        g.start_viewer(f"{name}.csv")
+        g.start_viewer(name)
         time.sleep(1)
         text = g.ssh(SESSION + f"{env} /tmp/wlsync 2>&1", timeout=40).stdout
         g.stop_viewer()
@@ -676,19 +691,45 @@ def p_perf(g):
         if name == "steady":
             m |= {f"panel_{k}": v for k, v in frame_stats(viewer_rows(g.log("steady.csv"))).items()}
         e = dict(x.split("=") for x in env.split())
-        p = sh(TOOLS["wlsync"], timeout=40, env=e)
+        p = sh(TOOLS["wlsync-host"], timeout=40, env=e)
         host[f"host_{name}_p50_ms"], host[f"host_{name}_p95_ms"] = _latency(p.stdout + p.stderr, "host")
         if name == "steady":
             fps = re.search(r"= ([\d.]+) fps", p.stdout)
             host["host_fps"] = float(fps[1])
     g.start_viewer()
     m |= host
+    g.perf = m
     return (f"{m['panel_fps']} fps on the {m['panel_hz']} Hz panel (host {m['host_fps']}), "
             f"{m['panel_late_per_1000']} late per 1000; sporadic p50/p95 {m['guest_sporadic_p50_ms']}/{m['guest_sporadic_p95_ms']} ms"
             f" (host {m['host_sporadic_p50_ms']}/{m['host_sporadic_p95_ms']})"), m
 
 
-PERF = {"desktop": g_desktop, "perf": p_perf}
+def gate(m):
+    """The goal of 0.1 (docs/plans): next to the same program on the host, a guest misses at most
+    1 frame per 1000 more and shows each less than one frame later. Returns what falls short."""
+    hz = m["panel_hz"]
+    missed = {k: max(0, 1000 * (1 - m[f"{k}_fps"] / hz)) for k in ("panel", "host")}
+    more = missed["panel"] - missed["host"]
+    # Frame rates are measured to 0.1 fps, which is 1 frame per 1000 at 120 Hz.
+    short = [f"misses {more:.0f} frames per 1000 more than the host"] if more > 1 + 100 / hz else []
+    for name in ("steady", "sporadic"):
+        added = m[f"guest_{name}_p50_ms"] - m[f"host_{name}_p50_ms"]
+        if added >= 1000 / hz:
+            short.append(f"{name}: {added:.1f} ms later than on the host, a frame is {1000 / hz:.1f} ms")
+    return short
+
+
+def p_gate(g):
+    """Judges what `perf` measured. The clocks of an idle GPU change the result: lock them first,
+    as docs/building.md says."""
+    m = getattr(g, "perf", None)
+    need(m, "nothing was measured")
+    short = gate(m)
+    need(not short, "; ".join(short))
+    return "within 1 frame per 1000 and one frame of latency of the host"
+
+
+PERF = {"desktop": g_desktop, "perf": p_perf, "gate": p_gate}
 
 
 # --- running and reporting
@@ -812,7 +853,7 @@ def run_guest(out, tier, name):
                     show(rows[-1])
     finally:
         g.down(force=True)
-        if g.state().get("tag"):
+        if g.log("supervisor.log").exists():
             for kind in ("backend.log", "qemu.log", "serial.log", "viewer.log", "supervisor.log"):
                 src = g.log(kind)
                 if src.exists():
@@ -829,13 +870,35 @@ BUS_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configur
 """
 
 
+LIBRARIES = ("/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/run/opengl-driver/lib")
+
+
+def matching_libraries(d):
+    """The environment for GPU programs between a driver update and the next reboot, when the
+    installed libraries don't fit the loaded kernel module: the ones we staged for it."""
+    ver = driver.running()
+    stage = BUILD / "exp4/nvidia-stage/lib"
+    if not ver or any(Path(p, f"libnvidia-glcore.so.{ver}").exists() for p in LIBRARIES) \
+            or not (stage / f"libnvidia-glcore.so.{ver}").exists():
+        return {}
+    print(f"  (the installed NVIDIA libraries don't fit the loaded driver {ver}, so the private screen uses the staged ones; "
+          "a reboot ends this)", flush=True)
+    gbm = d / "gbm"
+    gbm.mkdir(exist_ok=True)
+    (gbm / "nvidia-drm_gbm.so").unlink(missing_ok=True)
+    (gbm / "nvidia-drm_gbm.so").symlink_to(stage / "libnvidia-allocator.so.1")
+    return {"LD_LIBRARY_PATH": str(stage), "GBM_BACKENDS_PATH": str(gbm)}
+
+
 @contextlib.contextmanager
 def private_screen():
     """A headless GNOME Shell with a virtual 120 Hz monitor, which the viewer and other Wayland
     programs started meanwhile use. Windows on the user's desktop would get in the way, and one
-    hidden behind others gets no frames."""
-    if not (shutil.which("gnome-shell") and shutil.which("dbus-run-session")):
-        print("  (no gnome-shell for a private screen: the viewer opens on your desktop)")
+    hidden behind others gets no frames. On another desktop than GNOME the tests are also how
+    desklab gets tried there, so they use the real one, and say so first."""
+    here = os.environ.get("XDG_CURRENT_DESKTOP", "")
+    if "GNOME" not in here.upper() or not (shutil.which("gnome-shell") and shutil.which("dbus-run-session")):
+        print(f"  Windows open on your desktop ({here or 'unknown'}) from now on. Leave them uncovered: a covered one gets no frames.", flush=True)
         yield
         return
     d = BUILD / "run/screen"
@@ -846,19 +909,19 @@ def private_screen():
     sock.unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
     env |= {f"XDG_{k}_HOME": str(d / "home" / k.lower()) for k in ("CONFIG", "DATA", "CACHE", "STATE")}
-    env |= {"XDG_RUNTIME_DIR": str(d / "rt"), "GSETTINGS_BACKEND": "memory"}
+    env |= {"XDG_RUNTIME_DIR": str(d / "rt"), "GSETTINGS_BACKEND": "memory"} | (libraries := matching_libraries(d))
     with open(d / "screen.log", "wb") as log:
         p = subprocess.Popen(["dbus-run-session", f"--config-file={d / 'bus.conf'}", "--", "gnome-shell", "--headless",
                               "--no-x11", f"--wayland-display={sock.name}", "--virtual-monitor", "2560x1440@120"],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
-    old = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "DLP_ASSUME_VSYNC")}
+    old = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DISPLAY", "DLP_ASSUME_VSYNC", *libraries)}
     try:
         t0 = time.monotonic()
         while b"GNOME Shell started" not in (d / "screen.log").read_bytes():
             if p.poll() is not None or time.monotonic() - t0 > 20:
                 raise Error(f"the private screen did not start; see {(d / 'screen.log').relative_to(ROOT)}")
             time.sleep(0.2)
-        os.environ |= {"XDG_RUNTIME_DIR": str(d / "rt"), "WAYLAND_DISPLAY": sock.name, "DLP_ASSUME_VSYNC": "1"}
+        os.environ |= {"XDG_RUNTIME_DIR": str(d / "rt"), "WAYLAND_DISPLAY": sock.name, "DLP_ASSUME_VSYNC": "1"} | libraries  # dlp-check needs them, too
         os.environ.pop("DISPLAY", None)
         yield
     finally:
@@ -873,6 +936,22 @@ def private_screen():
         p.wait()
 
 
+def keep_awake():
+    """A process that keeps the host's screen on while it runs, or None. GNOME listens to its
+    own tool only; elsewhere this helps where logind is asked, and the viewer asks the compositor
+    (DLP_KEEP_AWAKE)."""
+    args = ["--what=idle:sleep", "--who=desklab", "--why=tests", "sleep", "infinity"]
+    if "GNOME" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper() and shutil.which("gnome-session-inhibit"):
+        args = ["gnome-session-inhibit", "--inhibit", "idle", "--reason", "desklab tests", "--inhibit-only"]
+    elif shutil.which("systemd-inhibit"):
+        args.insert(0, "systemd-inhibit")
+    else:
+        print("  (nothing here can keep the screen on: do so yourself, a sleeping GPU can stop a guest)", flush=True)
+        return None
+    return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
 @contextlib.contextmanager
 def undisturbed(on_desktop=False):
     """Being told to stop still cleans up; GNOME doesn't blank the screen for being idle
@@ -882,12 +961,8 @@ def undisturbed(on_desktop=False):
     def stop(*_):
         raise SystemExit("stopped")
     old = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
-    awake = None
-    if shutil.which("gnome-session-inhibit"):
-        awake = subprocess.Popen(["gnome-session-inhibit", "--inhibit", "idle", "--reason", "desklab tests",
-                                  "--inhibit-only"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-    ours = {"DLP_NO_INHIBIT": "1"} | ({"DLP_RIGHT_HALF": "1"} if on_desktop else {})
+    awake = keep_awake()
+    ours = {"DLP_NO_INHIBIT": "1", "DLP_KEEP_AWAKE": "1"} | ({"DLP_RIGHT_HALF": "1"} if on_desktop else {})
     os.environ |= ours
     try:
         with contextlib.nullcontext() if on_desktop else private_screen():
@@ -896,18 +971,18 @@ def undisturbed(on_desktop=False):
         for k in ours:
             os.environ.pop(k, None)
         if awake:
-            awake.terminate()
+            os.killpg(awake.pid, signal.SIGTERM)  # systemd-inhibit's child too
             awake.wait()
         for sig, handler in old.items():
             signal.signal(sig, handler)
 
 
 def run(tier, guests, do_compare):
-    missing = [str(p.relative_to(ROOT)) for p in TOOLS.values() if not p.exists()]
+    missing = [str(p) for p in TOOLS.values() if not p.exists()]
     if tier != "quick" and missing:
         raise Error(f"missing {', '.join(missing)}: run scripts/build.sh tools")
-    if tier != "quick" and vm.active():
-        raise Error(f"{vm.active().name} is running; tests need it shut down (desklab down {vm.active().name})")
+    if tier != "quick" and (other := guest.active()):
+        raise Error(f"{other['name']} is running; tests need it shut down (desklab down {other['name']})")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out = RESULTS / stamp
     out.mkdir(parents=True)
@@ -924,3 +999,27 @@ def run(tier, guests, do_compare):
     bad = [r["check"] for d in results for r in d["checks"] if r["status"] == "fail"]
     print(f"{'FAILED: ' + ', '.join(bad) if bad else 'passed'}; {sum(d['seconds'] for d in results)} s; {out.relative_to(ROOT)}")
     return not bad
+
+
+def main():
+    p = argparse.ArgumentParser(prog="desklab test", description="Run the tests. Guests run on a throwaway copy of their disk.")
+    p.add_argument("tier", choices=("quick", "smoke", "safe", "full", "perf"),
+                   help="quick: no VM, seconds; smoke: about 1 minute per guest; safe: the same in safe mode; full: about 5; "
+                        "perf: frame rate and latency, fills the host's screen for some seconds")
+    p.add_argument("guest", nargs="*", help="default: all guests")
+    p.add_argument("--compare", action="store_true", help="show what changed since the last good run")
+    a = p.parse_args()
+    try:
+        for n in a.guest:
+            Guest(n)  # a wrong name fails before anything runs
+        if a.tier == "quick" and a.guest:
+            raise Error("the quick tests don't use a guest")
+        sys.exit(0 if run(a.tier, a.guest or guest.names(), a.compare) else 1)
+    except Error as e:
+        sys.exit(f"desklab test: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
