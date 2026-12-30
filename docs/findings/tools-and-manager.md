@@ -47,3 +47,25 @@ Done as a person would, with a pointer and keys alone, in the manager on a hidde
 - **The manager closed and opened** during the installation: the VM went on, and the assistant was at the same step.
 - **Save and go back** with that Fedora: a file made after saving was gone after going back. Later starts showed a picture after 14-15 s.
 - **How the manager knows:** the supervisor reads the backend's log for the module's first request and the first exported buffer. That says that a picture arrives, not that it is the right one, so the assistant still asks.
+
+## The viewer's theme and button order (2026-12-30)
+- The bar follows the desktop's light or dark setting and GNOME's `button-layout`, live, from the same portal settings as the manager. "No preference" is light, as there. A thread with a small D-Bus client of our own (`viewer/src/desktop.rs`) reads them, so nothing waits for the bus: with no bus, no portal or a bus that never answers, the first frame came after 26-37 ms (old viewer: 31-38 ms). No new dependency.
+- **Checked** on a hidden GNOME 50.1 with software rendering, a viewer copy patched to show `wl_shm` pictures, and a stand-in for the portal's front end before GNOME's real backend: light, dark, buttons on the left, only Close, switching while running, every button at its new place. The final viewer showed all four guests' frames on the GPU in the smoke tests; its bar with the real portal hasn't been looked at.
+- **For tests:** moving a simulated pointer through the top left corner opens GNOME's overview, which scales the windows; turn `enable-hot-corners` off.
+
+## The command and the tests on the service (2026-12-30)
+- `desklab` is now a program in Rust and a client of the service, like the manager. The Python that ran VMs is gone; the tests keep a small client (`cli/guest.py`).
+- **Version reports without SSH:** the guest's module says its protocol number, and the backend notes which release's libraries a program asks NVIDIA's driver with. The backend has always turned NVIDIA's own version check into a query, so before this nobody noticed a mismatch.
+- **Screenshots** come from the backend, which hands the current frame to a second client without disturbing the viewer. Before, the viewer had to be closed for one. The first version closed its socket with unread data, which made the kernel drop the frame before the client read it.
+- **The service replaces itself** with a newer build and keeps its process and socket.
+- Tests of programs copied while other tests start processes fail with "Text file busy" now and then: the copy is still open in the other's child. Another process has to do the copying.
+
+## Packages (2026-12-30)
+- **`.deb`** (21 MB, from a container of Ubuntu 24.04, built in under 3 minutes): installs on clean Ubuntu 24.04 and 26.04. On 26.04, without compilers or Nix, a copy of the Fedora GNOME guest had its first accelerated picture 22-27 s after `desklab up`, including the 423 MB download from NVIDIA; saving a state and going back to it worked, too. That ran in a container with the GPU's devices and without a window. A minimal system lacked certificates for the download, and `libEGL` and Wayland's libraries, which are loaded at run time; the package depends on them now.
+  - **Open: `desklab shot` fails in that container.** NVIDIA's Vulkan driver finds the GPU and gives up without a reason (error -9). Docker's seccomp and AppArmor rules aren't the cause, and no library is missing any more. The container had the GPU's render node but not its display node (`/dev/dri/card*`), which may be it; not tried. The same code works on this computer from the repository and from the Nix package. To check on a real installation.
+- **Nix package:** QEMU is built without its own processor emulation (TCG), which we never use. Everything in the Nix store is read-only, and so were the copies of the UEFI settings made from it; QEMU then didn't start. Fixed; a copy of the NixOS guest starts from the package in 13 s and gives a screenshot, while a guest of the repository's desklab runs beside it.
+- **The Nix shell** builds everything in about 4 minutes from an empty copy, with nothing from `apt`. Programs for guests are linked with `zig cc` for glibc 2.34 and the standard loader; they ran in Debian 12 and Fedora 45 containers. NixOS and Fedora GNOME pass the smoke test with these builds.
+
+## All guests, all checks (2026-12-30)
+- `desklab test full` passes on Fedora GNOME, Fedora KDE, NixOS and Pop in one run of 14 minutes, on the private screen; `test safe` on all four in 2 minutes. No known failure showed up. Driver 595.112.07, module `f355e429536b`.
+- An earlier run that day failed 7 checks per guest with "no NVIDIA device". That was the test runner: `dlp-check` on the host used the newly installed libraries, which don't fit the loaded driver. It gets the matching ones now, as the private screen did already.

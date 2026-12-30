@@ -6,19 +6,20 @@ window without copies. The goal is a maintainable alternative to virt-manager or
 VirtualBox for desktop experiments: close to native, built on standard pieces
 (KVM, QEMU, vhost-user, DRM/KMS, Wayland), with small local patches.
 
-Status: the feasibility experiments are done, and work towards a 0.1 has started. The guest renders on the host GPU and its frames
-reach a host Wayland window zero-copy, paced by the host display, under QEMU. A
-virtual display output (KMS) works: Weston's desktop shows in the host window
-through guest page-flips, and the stock Pop!_OS COSMIC session runs on it with native
-fences and syncobjs in the guest (Exp 4). See
-[the plan](docs/plans/2026-12-23-desklab-0.1.md) and
-[the findings](docs/findings/README.md).
+Status: before 0.1. Fedora (GNOME, KDE), Pop!_OS (COSMIC) and NixOS (Hyprland, niri) run at the
+host display's rate, up to 120 Hz, from a manager or a command. Tested on one computer and one
+driver version. What is left is in [the plan](docs/plans/2026-12-23-desklab-0.1.md); results and
+measurements are in [the findings](docs/findings/README.md).
+
+**Documentation:** [using desklab](docs/guide.md) · [setup from the repository](docs/setup.md) ·
+[building, tests, packages](docs/building.md) · [the service and its API](docs/api.md) ·
+[NVIDIA driver versions](docs/driver-versions.md)
 
 ## Architecture
 
 ```
 +------------------------------------------------------------------------------+
-| Host: Linux, NVIDIA driver 595.112.07, GNOME/Mutter (Wayland), RTX 4070      |
+| Host: Linux, NVIDIA driver (open modules), Wayland desktop                   |
 |                                                                              |
 |  +- QEMU (KVM, honor-guest-pat=on) ----+       +- vhost-user-nvgpu --------+ |
 |  |                                     |       |  (backend, sandboxed)     | |
@@ -31,7 +32,7 @@ fences and syncobjs in the guest (Exp 4). See
 |  |    - /dev/nvidia* proxies           | queues|  (SHMEM_MAP)              | |
 |  |    - render node, NVGPU_PRESENT     |       |                           | |
 |  |    - present events (DRM events)    |       |  present: exports the     | |
-|  |    - virtual KMS (Exp 4 spike)      |       |  host buffer as a dma-buf | |
+|  |    - virtual display (KMS)          |       |  host buffer as a dma-buf | |
 |  +-------------------------------------+       +-------------+-------------+ |
 |                                       dma-buf fds, PRESENT   |   ^           |
 |                                       (dlp socket)           v   | FRAME_DONE|
@@ -41,7 +42,7 @@ fences and syncobjs in the guest (Exp 4). See
 |                                                | dma-buf           |         |
 |                                                +---------+---------+         |
 |                                                          v                   |
-|                                             Mutter composites on the GPU     |
+|                                      the desktop composites on the GPU       |
 +------------------------------------------------------------------------------+
 ```
 
@@ -51,47 +52,44 @@ A frame's path:
    as the host's). Its ioctls go through `virtio_gpu_nv.ko` to the backend, which
    replays them on the host driver; GPU memory is mapped straight into the guest,
    so rendering runs at host speed.
-2. The guest presents a buffer (`NVGPU_PRESENT` on the render node; in Exp 4 a
-   KMS page-flip). Only a descriptor crosses: handle, format, stride, modifier.
+2. The guest's desktop flips a page on the virtual display (test programs use
+   `NVGPU_PRESENT` on the render node). Only a descriptor crosses: handle, format, stride, modifier.
 3. The backend exports the host object behind that buffer as a dma-buf (once per
    buffer) and passes it to the viewer over a Unix socket (`tools/present/dlp.h`).
-4. The viewer wraps it in a `wl_buffer` and commits it; Mutter composites it.
+4. The viewer wraps it in a `wl_buffer` and commits it; the host's desktop composites it.
    No CPU copy anywhere.
 5. The viewer's frame callbacks, buffer releases and presentation feedback travel
    back to the guest as DRM events, so the guest renders when the host display
    wants a frame and reuses a buffer only once the host has let go of it.
 
-The guest needs its own kernel module and NVIDIA userspace matching the host
-driver. The "guest tools" install those on a stock distro, like VirtualBox Guest
-Additions.
+The guest needs its own kernel module, and NVIDIA's libraries of exactly the host driver's
+version. Both are on the "guest tools" disk that desklab attaches to every VM: installed once in
+the guest, they keep themselves current, like VirtualBox's Guest Additions.
+
+```
+desklab command ─┐
+manager ─────────┼─ HTTP + JSON on a Unix socket ─ desklab-service ─ a supervisor per VM ─ backend, QEMU, viewer
+tests ───────────┘
+```
+
+A VM doesn't depend on the service, and the service not on its clients.
 
 ## Getting started
 
-[Setup on a new computer](docs/setup.md) goes from a clone to running tests. In short:
+[Setup](docs/setup.md) goes from a clone to running tests. In short:
 
 ```
-scripts/check-host.sh          # what is missing here? Tested with NVIDIA driver 595.112.07 (open modules)
+nix develop                    # everything needed to build
+scripts/check-host.sh          # what is missing here that Nix can't bring?
 scripts/build.sh               # downloads and patches the upstream projects, builds everything
 ./desklab test quick
 scripts/nixos-install.sh       # or scripts/fedora-install.sh gnome|kde
-./desklab test smoke nixos
+./desklab up nixos
 ```
 
-## Using it
-
-```
-./desklab list                 # the guests and what runs
-./desklab up pop               # start one and open its window (one at a time)
-./desklab up --safe pop        # without the NVIDIA driver or acceleration, for repairs
-./desklab ssh pop [command]
-./desklab shot pop             # screenshot
-./desklab switch nixos niri    # another desktop on the NixOS guest
-./desklab down pop
-./desklab reset pop            # throw away everything changed in a stock guest
-```
-
-A tap on Right Ctrl switches whether shortcuts such as Super and Alt+Tab go to the guest.
-Closing the window leaves the guest running; `desklab view` opens it again.
+`./desklab --help` lists the commands and [the guide](docs/guide.md) explains them.
+`scripts/release.sh` makes a `.deb` and a tarball, `nix run` starts the manager from a Nix
+package ([building](docs/building.md#packages)).
 
 **Keep the host's screen from blanking while a guest runs:** if the GPU goes to sleep, the
 guest can stop for good ([findings](docs/findings/robustness.md)).
@@ -99,11 +97,11 @@ guest can stop for good ([findings](docs/findings/robustness.md)).
 ## Testing
 
 ```
-./desklab test quick                  # no VM, about a second
+./desklab test quick                  # no VM, about half a minute
 ./desklab test smoke [guest...]       # starts, right driver and mode, input, picture, shutdown
 ./desklab test safe [guest...]        # the desktop in safe mode
 ./desklab test full [guest...]        # plus correct frames, browser, viewer restart, reboot
-./desklab test perf [guest...]        # frame rate and latency; fills the host's screen for a while
+./desklab test perf [guest...]        # frame rate and latency against the host; on your real screen
 ```
 
 Tests run on a throwaway copy of the guest's disk. `--compare` shows what changed since the
@@ -112,47 +110,50 @@ last good run; results and logs are in `build/results/tests/`. Failures we know 
 
 ## Repository layout
 
-- `docs/setup.md`: from a clone to running tests. `docs/building.md`: changing upstream code.
-  [`docs/driver-versions.md`](docs/driver-versions.md): adding a new NVIDIA driver version.
-- `docs/plans/`: the 0.1 plan with status, and the closed experiment plan.
-- `docs/findings/`: results, measurements and what each fix was for, by topic.
+- `docs/`: the pages above; `docs/plans/`: what is planned and its status; `docs/findings/`:
+  results, measurements and what each fix was for, by topic.
 - `patches/`: local patches to the upstream projects, applied in order on the revisions
   pinned in `patches/sources`. `scripts/sources.sh check` verifies that `upstream/` is
   exactly that.
-  - `virtio-nvgpu/`: ABI tables for 595.112.07, an NVKMS command fix, the present
-    path (0003), QEMU shared-memory support (0004), present events (0005),
-    virtual KMS output (0006), fence forwarding: native fences and syncobjs in
-    the guest (0007), a mode at the host output's refresh and flip times on the
-    host's vblanks (0008), the current frame for a new viewer (0009), releases of closed
-    buffers (0010), the refresh again after a guest reboot (0011).
-  - `qemu/`: vhost-user device config up to 4 KiB; shared-memory mappings kept
-    out of the back-end's memory table.
+  - `virtio-nvgpu/`: tables for 595.112.07 and 595.112.13 (0001, 0019), an NVKMS command's number
+    by release (0002, 0018), the present path (0003), QEMU shared-memory support (0004), present
+    events (0005), the virtual display (0006), native fences and syncobjs in the guest (0007), the
+    host's refresh rate and flip times (0008, 0011, 0014), the current frame for a new viewer
+    (0009), who owns a buffer (0010, 0013), device resets (0012), the host-drawn pointer (0015),
+    version reports (0016), a frame for screenshots (0017).
+  - `qemu/`: vhost-user device config up to 4 KiB; shared-memory mappings kept out of the
+    back-end's memory table; device resets passed on; a sleeping host GPU survived (not tested).
   - `nesbox/`: honour guest PAT on Intel.
 - `viewer/`: `desklab-viewer`, the Wayland viewer with its title bar and menus (Rust).
-- `service/`: `desklab-service`, which runs the VMs and serves [the API](docs/api.md); `service/api`
-  has the API's types and a client for it (Rust). New, and not yet used by the `desklab` command.
-- `manager/`: `desklab-manager`, the window to make, set up, start and stop VMs, a client of the
-  service (Rust, GPUI Kit). New.
+- `service/`: `desklab-service`, which runs the VMs (`src/`), the `desklab` command (`cli/`), and
+  what they share with the manager (`api/`): types, file locations, a client. `drivers.txt` lists
+  the NVIDIA releases we have tables for.
+- `manager/`: `desklab-manager`, the window to make, set up, start and stop VMs (Rust, GPUI Kit).
 - `tools/present/`: the producer/viewer protocol (`dlp.h`), the test presenter
   (host and guest modes), and `dlp-check` (reads frames back for CRC checks).
-- `desklab`, `cli/`: the command below. `cli/vm.py` starts and stops guests, `cli/checks.py`
-  holds the tests, `cli/driver.py` knows the NVIDIA drivers.
+- `desklab`: starts the built command. `cli/`: the tests (`checks.py`), their client for the
+  service (`guest.py`), and the driver check that works before anything is built (`driver.py`).
 - `guest-tools/`: what goes on the guest tools disk, next to NVIDIA's libraries and the module's
-  source: the installer and the part that runs at each start. `cli/tools.py` makes the disk, and
-  `desklab up` attaches it as a CD. For Fedora, Pop!_OS and NixOS.
+  source: the installer and the part that runs at each start. For Fedora, Ubuntu and Pop!_OS;
+  `nix/guest-tools.nix` is the same for NixOS. The service makes the disk.
+- `packaging/`: menu entries, systemd units, the release container.
 - `guests/`: one small file per guest: disk, SSH port, sizes. `images`: the installer ISOs,
   with addresses and checksums.
-- `tests/`: unit tests of the command, and the list of known failures.
-- `scripts/`: `check-host.sh` says what this computer lacks. `build.sh` builds everything the
-  host needs. `images.sh` downloads and verifies the ISOs. `guest-tools-install.sh` adds the guest tools to a stock
-  guest (Pop!_OS, Fedora). `fedora-install.sh` installs a Fedora guest unattended, tools
-  included. `nixos-install.sh` installs the NixOS guest unattended,
-  `nixos-deploy.sh` is behind `desklab switch`. `noctalia-check.sh` and `shell-fps.sh` test
-  two desktop shells. The `exp*` scripts are the feasibility experiments, kept for reference:
-  `exp3-qemu-run.sh` and `exp4-qemu-run.sh` run a minimal guest without a distro.
+- `tests/`: unit tests of the scripts, and the list of known failures.
+- `scripts/`:
+  - host: `check-host.sh`, `build.sh`, `sources.sh`, `install.sh` and `release.sh` (packages);
+  - drivers: `nvidia-userspace.py` gets NVIDIA's libraries, `driver-tables.py` makes the tables
+    for a release;
+  - test guests: `images.sh` downloads the ISOs, `fedora-install.sh` and `nixos-install.sh`
+    install unattended, `guest-tools-install.sh` and `pop-prepare.sh` finish a Pop install,
+    `nixos-deploy.sh` is behind `desklab switch`;
+  - tests by hand: `host-lock-test.sh`, `host-blank-test.sh` (both affect your computer),
+    `noctalia-check.sh` and `shell-fps.sh`;
+  - `exp*`: the feasibility experiments, kept for reference.
 - `nix/`: the NixOS guest as a flake, one configuration per desktop
   (`nix/desktops/`: Hyprland and niri, each bare or with the Noctalia shell);
-  `guest-tools.nix` is the guest tools as a NixOS module.
+  `guest-tools.nix` is the guest tools as a NixOS module. `flake.nix` at the top is another flake:
+  the development shell (`nix/dev/`) and desklab's own packages (`nix/packages.nix`).
 - `tools/gbmprobe/`: NVIDIA GBM + EGL on a guest DRM node, presented per frame
   (`LOAD=N`: slow frames for the sync check).
 - `tools/wlsync/`: Wayland EGL client whose frames encode a counter;
