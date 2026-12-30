@@ -12,13 +12,13 @@ const WINDOW: (f32, f32) = (860., 620.); // less the shadow
 struct Bench { view: Entity<Manager>, window: WindowHandle<Root>, orders: Receiver<Order>, updates: Sender<Update> }
 
 fn vm(name: &str, state: State) -> Vm {
-    Vm { name: name.into(), state, safe: false, temporary: false, since: None,
+    Vm { name: name.into(), state, safe: false, temporary: false, since: None, progress: None,
          settings: Settings { cpus: 8, memory_mib: 8192, video_memory_mib: 6144, ssh_port: None, iso: None },
          disk: None, guest: None, window: state == State::Running, removable: false, setup: None, problem: None }
 }
 
 fn host(level: Level) -> Host {
-    Host { ready: level != Level::Stop, max_running: 1, kvm: true, cpus: 16, memory_mib: 32000, disk_free_gib: 100,
+    Host { ready: level != Level::Stop, max_running: 1, kvm: true, libraries: true, cpus: 16, memory_mib: 32000, disk_free_gib: 100,
            driver: Driver { version: Some("1.2.3".into()), level, message: "the driver".into() } }
 }
 
@@ -87,6 +87,19 @@ async fn starts_and_stops(cx: &mut TestAppContext) {
     assert!(!b.shows(cx, "Open window"));
     b.click(cx, "Shut down");
     assert_eq!(b.order(), Some(Order::Stop("a".into(), Stop::default())));
+}
+
+#[gpui_kit::test]
+async fn a_download_can_be_cancelled(cx: &mut TestAppContext) {
+    let b = Bench::new(cx, Level::Ok, vec![Vm { progress: Some("downloading 10%".into()), ..vm("a", State::Starting) }]);
+    assert!(b.says(cx, "downloading 10%") && !b.shows(cx, "Cut power…"));
+    b.click(cx, "Cancel");
+    assert_eq!(b.order(), Some(Order::Stop("a".into(), Stop::default())));
+    b.tell(cx, Event::Vm(Box::new(vm("a", State::Starting))));
+    assert!(!b.says(cx, "downloading 10%") && b.shows(cx, "Cut power…"));
+    let g = desklab_api::Guest { module: true, first_frame: Some(true), libraries: Some("595.112.07".into()), ..Default::default() };
+    // The list of facts isn't among the texts that `says` finds.
+    assert_eq!(tools_text(&Vm { guest: Some(g), ..vm("a", State::Running) }).as_deref(), Some("working, NVIDIA 595.112.07"));
 }
 
 #[gpui_kit::test]
@@ -269,7 +282,7 @@ async fn the_assistant_leads_to_the_end(cx: &mut TestAppContext) {
     assert_eq!(b.order(), None);
     b.tell_vm(cx, new_vm(Setup::Accelerate, State::Off, false));
     assert_eq!((b.order(), b.order()), (start(false), None));
-    let on = |frame| Vm { guest: Some(desklab_api::Guest { module: frame, first_frame: Some(frame), libraries: None }), ..new_vm(Setup::Accelerate, State::Running, false) };
+    let on = |frame| Vm { guest: Some(desklab_api::Guest { module: frame, first_frame: Some(frame), ..Default::default() }), ..new_vm(Setup::Accelerate, State::Running, false) };
     b.tell_vm(cx, on(false));
     assert!(!b.shows(cx, "Yes, it works"));
     b.tell_vm(cx, on(true));

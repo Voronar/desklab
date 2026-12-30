@@ -2,7 +2,7 @@
 //! their own, so that the window never waits.
 use async_channel::{Receiver, Sender, unbounded};
 use desklab_api::client::Client;
-use desklab_api::{Change, Create, Event, Problem, Start, Stop, Vm};
+use desklab_api::{Change, Create, Event, Problem, Start, Stop, Vm, Window, session_env};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,9 +51,10 @@ pub fn connect(client: Client) -> (Sender<Order>, Receiver<Update>) {
             let name = order.name().to_owned();
             let at = |what: &str| format!("vms/{name}/{what}");
             let answer = match &order {
-                Order::Start(_, body) => c.post(&at("start"), body).map(done),
+                // Windows open on this desktop, wherever the service was started from.
+                Order::Start(_, body) => c.post(&at("start"), &Start { env: session_env(), ..body.clone() }).map(done),
                 Order::Stop(_, body) => c.post(&at("stop"), body).map(done),
-                Order::Window(_) => c.post(&at("window"), &()).map(done),
+                Order::Window(_) => c.post(&at("window"), &Window { env: session_env(), frame_log: None }).map(done),
                 Order::Save(_) => c.post(&at("checkpoint"), &()).map(done),
                 Order::GoBack(_) => c.post(&at("reset"), &()).map(done),
                 Order::Delete(n) => c.delete(&format!("vms/{n}")).map(|()| None),

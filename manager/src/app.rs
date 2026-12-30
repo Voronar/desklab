@@ -48,14 +48,21 @@ pub fn state_text(vm: &Vm) -> &'static str {
 }
 
 /// Whether the guest can use the GPU, as far as anyone can tell from outside.
-fn tools_text(vm: &Vm) -> Option<&'static str> {
+fn tools_text(vm: &Vm) -> Option<String> {
     use desklab_api::Setup;
-    match &vm.guest {
-        Some(g) if g.first_frame == Some(true) => Some("working"),
-        Some(g) if g.module => Some("connected, no picture yet"),
-        Some(_) => Some("not connected"),
-        None => matches!(vm.setup, Some(Setup::Install | Setup::Tools)).then_some("not installed yet"),
-    }
+    let text = match &vm.guest {
+        Some(g) => {
+            let what = match g {
+                g if g.first_frame == Some(true) => "working",
+                g if g.module => "connected, no picture yet",
+                _ => "not connected",
+            };
+            match &g.libraries { Some(v) => format!("{what}, NVIDIA {v}"), None => what.into() }
+        }
+        None if matches!(vm.setup, Some(Setup::Install | Setup::Tools)) => "not installed yet".into(),
+        None => return None,
+    };
+    Some(text)
 }
 
 fn gib(mib: u32) -> String {
@@ -271,6 +278,11 @@ impl Manager {
                     }))
             }
             State::Saving => row.child(Button::new("busy").label("Saving").loading(true).disabled(true)),
+            // A download, before there is anything to cut the power of.
+            State::Starting if vm.progress.is_some() => {
+                row.child(Button::new("busy").label("Starting").loading(true).disabled(true))
+                    .child(Button::new("cancel").label("Cancel").outline().on_click(press(Action::Stop)))
+            }
             State::Starting | State::Stopping => {
                 let label = if vm.state == State::Starting { "Starting" } else { "Shutting down" };
                 row.child(Button::new("busy").label(label).loading(true).disabled(true))
@@ -319,8 +331,8 @@ impl Manager {
     fn details(&self, vm: &Vm, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tag = match vm.state {
             State::Off => Tag::secondary(),
-            State::Running => Tag::success(),
-            _ => Tag::info(),
+            State::Running => Tag::success().text_color(Hsla::black()),
+            _ => Tag::info().text_color(Hsla::black()),
         };
         // This computer's driver first: with it, every start fails for the same reason.
         let host = self.host.as_ref().filter(|h| h.driver.level == Level::Stop && vm.state == State::Off)
@@ -331,7 +343,7 @@ impl Manager {
             .item("Processors", s.cpus.to_string().as_str(), 1)
             .item("Memory", gib(s.memory_mib).as_str(), 1)
             .item("Video memory", format!("up to {}", gib(s.video_memory_mib)).as_str(), 1);
-        if let Some(t) = tools_text(vm) { facts = facts.item("Guest tools", t, 1); }
+        if let Some(t) = tools_text(vm) { facts = facts.item("Guest tools", t.as_str(), 1); }
         if let Some(iso) = &s.iso { facts = facts.item("Installer", iso.rsplit('/').next().unwrap_or(iso).to_owned().as_str(), 1); }
         if let Some(d) = &vm.disk {
             facts = facts.item("Disk", format!("{} GiB, of which {} GiB used", d.size_gib, d.used_gib).as_str(), 1);
@@ -353,6 +365,7 @@ impl Manager {
                 })).text_sm().text_color(muted)))
             .when(vm.temporary, |d| d.child(
                 Label::new("Everything changed in it is thrown away when it stops.").text_sm().text_color(muted)))
+            .when_some(vm.progress.clone(), |d, p| d.child(Label::new(p).text_sm().text_color(muted)))
             .when_some(problem, |d, p| d.child(self.problem(&p, vm, cx)))
             .child(facts)
     }
