@@ -9,6 +9,9 @@ pub const FRAME_DONE: u32 = 2;
 pub const RELEASE: u32 = 3;
 pub const PRESENTED: u32 = 4;
 pub const OUTPUT: u32 = 5;
+/// For a look at the current frame (dlp-check); this program never sends it.
+#[allow(dead_code)]
+pub const GLANCE: u32 = 6;
 pub const IMPORT: u32 = 0x81;
 pub const PRESENT: u32 = 0x82;
 pub const DESTROY: u32 = 0x83;

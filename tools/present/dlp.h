@@ -26,6 +26,9 @@ enum dlp_type {
 	DLP_RELEASE = 3,     /* the buffer is free to render into again */
 	DLP_PRESENTED = 4,   /* presentation feedback for one frame */
 	DLP_OUTPUT = 5,      /* the output's refresh: after HELLO, and on a change */
+	DLP_GLANCE = 6,      /* instead of HELLO, just a header: IMPORT and PRESENT of the
+	                      * frame shown now, if any, then the producer hangs up. It
+	                      * doesn't disturb the viewer. */
 	/* producer -> viewer */
 	DLP_IMPORT = 0x81,   /* a new buffer, with its fds */
 	DLP_PRESENT = 0x82,  /* show this buffer */

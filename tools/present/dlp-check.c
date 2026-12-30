@@ -2,6 +2,7 @@
  * dlp-check: a dlp viewer that checks pixels instead of showing them.
  *
  *   dlp-check SOCKET [FRAMES]
+ *   dlp-check SOCKET glance FILE    the frame shown now, as a PPM; a viewer can stay open
  *
  * Connects to a producer (the host presenter, or the virtio-nvgpu backend on a
  * guest's behalf), offers the modifiers this GPU can import, imports every
@@ -178,10 +179,12 @@ static void import(const struct dlp_import *im, int fd) {
 
 /* DUMP=dir: every DUMP_EVERY-th frame (default 120) also goes to dir/seq-N.ppm. */
 static const void *last_map;
+static const char *glance;
 static void dump_ppm(const struct ibuf *b, unsigned long long seq) {
 	const char *dir = getenv("DUMP");
 	char path[512];
-	snprintf(path, sizeof path, "%s/seq-%06llu.ppm", dir, seq);
+	if (glance) snprintf(path, sizeof path, "%s", glance);
+	else snprintf(path, sizeof path, "%s/seq-%06llu.ppm", dir, seq);
 	FILE *f = fopen(path, "wb");
 	if (!f) { fprintf(stderr, "dlp-check: %s: %s\n", path, strerror(errno)); return; }
 	fprintf(f, "P6\n%u %u\n255\n", b->w, b->h);
@@ -309,7 +312,8 @@ static void send_msg(int s, const void *m, size_t len) {
 }
 
 int main(int argc, char **argv) {
-	if (argc < 2) DIE("usage: dlp-check SOCKET [FRAMES]");
+	if (argc < 2) DIE("usage: dlp-check SOCKET [FRAMES | glance FILE]");
+	if (argc == 4 && !strcmp(argv[2], "glance")) glance = argv[3];
 	long frames = argc > 2 ? strtol(argv[2], NULL, 0) : 0; /* 0: until the producer hangs up */
 	vk_init();
 
@@ -318,6 +322,11 @@ int main(int argc, char **argv) {
 	snprintf(sa.sun_path, sizeof sa.sun_path, "%s", argv[1]);
 	if (s < 0 || connect(s, (void *)&sa, sizeof sa)) DIE("connect %s: %s", argv[1], strerror(errno));
 
+	if (glance) {
+		struct dlp_hdr g = { DLP_GLANCE, sizeof g };
+		send_msg(s, &g, sizeof g);
+		goto receive;
+	}
 	static union { struct dlp_hello h; char raw[sizeof(struct dlp_hello) + 64 * sizeof(struct dlp_format)]; } hm;
 	int n = import_mods(hm.h.formats, 64);
 	hm.h.hdr.type = DLP_HELLO;
@@ -329,7 +338,9 @@ int main(int argc, char **argv) {
 
 	struct sigaction sa_int = { .sa_handler = on_int }; /* no SA_RESTART: recvmsg returns EINTR */
 	sigaction(SIGINT, &sa_int, NULL);
-	long seen = 0;
+	long seen;
+receive:
+	seen = 0;
 	for (;;) {
 		union { struct dlp_hdr h; struct dlp_import i; struct dlp_present p; struct dlp_destroy d; char raw[256]; } m;
 		char cbuf[CMSG_SPACE(sizeof(int) * DLP_MAX_PLANES)];
@@ -350,11 +361,14 @@ int main(int argc, char **argv) {
 		switch (m.h.type) {
 		case DLP_IMPORT:
 			if (nfds != 1 || m.i.n_planes != 1) DIE("IMPORT: %d fds, %u planes (1 expected)", nfds, m.i.n_planes);
+			if (glance) m.i.buffer_id = 0; /* a long session's ids pass MAXBUF */
 			import(&m.i, fds[0]);
 			break;
 		case DLP_PRESENT: {
+			if (glance) m.p.buffer_id = 0;
 			if (m.p.buffer_id >= MAXBUF || !bufs[m.p.buffer_id].live) DIE("PRESENT of unknown buffer %u", m.p.buffer_id);
 			uint32_t crc = check(&bufs[m.p.buffer_id]);
+			if (glance) { dump_ppm(&bufs[m.p.buffer_id], 0); close(s); return 0; }
 			printf("dlp-check: seq %llu buffer %u crc 0x%08x\n", (unsigned long long)m.p.seq, m.p.buffer_id, crc);
 			if (getenv("SEQ")) seq_check(&bufs[m.p.buffer_id], (unsigned long long)m.p.seq);
 			if (getenv("CENTRE")) { /* colours across the output's middle, for the tab check (cli/checks.py) */
@@ -397,6 +411,7 @@ int main(int argc, char **argv) {
 			for (int i = 0; i < nfds; i++) close(fds[i]);
 		}
 	}
+	if (glance) DIE("the guest shows nothing");
 out:
 	if (getenv("SEQ"))
 		printf("dlp-check: SEQ %s: %ld frames, %ld without the window, %ld advanced, %ld repeated, %ld went back, %ld mixed\n",

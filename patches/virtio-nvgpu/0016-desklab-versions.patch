@@ -1,0 +1,136 @@
+desklab: the host learns what the guest has, without asking it over SSH
+
+- The driver sends the version of its messages with its first request, and the backend
+  logs it next to its own. Older drivers send 0, which counts as version 1.
+- NVIDIA's libraries name their release in the version check. The backend answers that
+  check for any release, so a guest with the wrong libraries went unnoticed; it now logs
+  each release once.
+
+desklab-service reads both lines. Applies after 0001-0015.
+
+--- a/device/src/nvidia/ioctl.rs
++++ b/device/src/nvidia/ioctl.rs
+@@ -48,6 +48,23 @@
+         }
+     }
+ 
++    /// desklab: NVIDIA's libraries send their release with `NV_ESC_CHECK_VERSION_STR`,
++    /// in the same struct, and rely on the driver to refuse another one. We turn the
++    /// check into a question, so a guest with the wrong libraries never hears of it.
++    /// Say it here instead, once per release; the supervisor reads this line. The guest
++    /// chooses the text, so only a version is let through, and not many of them.
++    pub(super) fn note_guest_libraries(&mut self, param_in: &[u8]) {
++        let Some(tail) = param_in.get(8..) else { return };
++        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
++        let Ok(text) = std::str::from_utf8(&tail[..end]) else { return };
++        if text.len() > 16 || abi::version::DriverVersion::parse(text).is_none() || self.guest_libraries.len() >= 16 {
++            return;
++        }
++        if self.guest_libraries.insert(text.to_owned()) {
++            log::info!("guest libraries: NVIDIA {text}");
++        }
++    }
++
+     /// Refuse an RM_ALLOC whose class needs a capability this guest lacks.
+     ///
+     /// The ioctl succeeds and RM's own status word says INVALID_CLASS, which is
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -288,6 +288,8 @@
+     /// is the question a benchmark of this design turns on, and counting log
+     /// lines answers a different one -- what the log level happened to print.
+     msg_counts: std::collections::BTreeMap<&'static str, u64>,
++    /// desklab: releases of NVIDIA's libraries seen in the guest. See `note_guest_libraries`.
++    guest_libraries: std::collections::BTreeSet<String>,
+     /// Every live placement, by the id the guest quotes to take it back.
+     live_maps: std::collections::HashMap<u32, LiveMap>,
+     /// Guarded buffers for parameter blocks, reused across calls.
+@@ -390,6 +392,7 @@
+             aperture: Default::default(),
+             dri_given: Default::default(),
+             msg_counts: std::collections::BTreeMap::new(),
++            guest_libraries: std::collections::BTreeSet::new(),
+             live_maps: std::collections::HashMap::new(),
+             guards: Default::default(),
+             rmctrl: None,
+@@ -999,7 +1002,9 @@
+             MsgType::Mmap => self.handle_mmap(payload, resp_buf),
+             MsgType::Munmap => self.handle_munmap(payload, resp_buf),
+             MsgType::GetProcFiles => {
+-                // desklab: the driver asks once, each time it starts.
++                // desklab: the driver asks once, each time it starts. The supervisor
++                // reads this line.
++                log::info!("guest driver: protocol {}, ours is {}", hdr.padding.max(1), protocol::PROTOCOL);
+                 if let Some(link) = self.present_link() {
+                     link.lock().unwrap().guest_started();
+                 }
+--- a/device/src/nvidia/simple.rs
++++ b/device/src/nvidia/simple.rs
+@@ -48,6 +48,7 @@
+         // which triggers version query mode in newer drivers.
+         // ---------------------------------------------------------------
+         if escape == 0xd2 && param_buf.len() >= 4 {
++            self.note_guest_libraries(param_in);
+             // Try Cmd='2' first (query mode in newer drivers)
+             param_buf[0] = b'2'; // Cmd = '2'
+             // Leave other fields as-is, call host
+--- a/device/src/nvidia/tests.rs
++++ b/device/src/nvidia/tests.rs
+@@ -22,6 +22,19 @@
+     }
+ 
+     #[test]
++    fn notes_each_release_of_the_guests_libraries_once() {
++        let mut b = backend();
++        b.note_guest_libraries(&t4_version_reply());
++        b.note_guest_libraries(&t4_version_reply());
++        let mut junk = vec![0u8; 72];
++        junk[8..20].copy_from_slice(b"1.2.3\n[ERROR");
++        b.note_guest_libraries(&junk);
++        b.note_guest_libraries(&[0u8; 72]);
++        b.note_guest_libraries(&[0u8; 4]);
++        assert_eq!(b.guest_libraries.iter().collect::<Vec<_>>(), ["580.178.04"]);
++    }
++
++    #[test]
+     fn no_profile_before_the_version_is_known() {
+         let b = backend();
+         assert_eq!(b.check_abi(NV_ESC_RM_CONTROL, 32), AbiCheck::NoProfile);
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -97,6 +97,11 @@
+ 
+ /* ───────── Wire protocol constants ───────── */
+ 
++/* desklab: the version of all messages below, sent with the first one, so that the
++ * host can say when the two halves don't fit. See PROTOCOL in
++ * protocol/src/messages.rs. */
++#define NVGPU_PROTOCOL 1
++
+ #define NVGPU_MSG_OPEN 1
+ #define NVGPU_MSG_CLOSE 2
+ #define NVGPU_MSG_IOCTL 3
+@@ -5111,7 +5116,7 @@
+   req->msg_type = cpu_to_le32(NVGPU_MSG_GET_PROC_FILES);
+   req->handle = 0;
+   req->status = 0;
+-  req->padding = 0;
++  req->padding = cpu_to_le32(NVGPU_PROTOCOL);
+ 
+   ret = nvgpu_send_recv(dev, req, sizeof(*req), resp_buf, resp_size);
+   if (ret < 0) {
+--- a/protocol/src/messages.rs
++++ b/protocol/src/messages.rs
+@@ -34,6 +34,12 @@
+ // Message type discriminants
+ // ---------------------------------------------------------------------------
+ 
++/// desklab: the version of everything in this file, which the driver sends in the
++/// `padding` of its `GetProcFiles` request. Raise it here and in the driver
++/// (`NVGPU_PROTOCOL`) with any change that an older half would misread. Drivers from
++/// before it was sent say 0 and speak version 1.
++pub const PROTOCOL: u32 = 1;
++
+ /// Identifies the kind of message in a `MsgHeader`.
+ #[repr(u32)]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]

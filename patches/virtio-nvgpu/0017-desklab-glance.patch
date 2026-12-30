@@ -1,0 +1,223 @@
+desklab: a look at the current frame, without taking the viewer's place
+
+A client that says GLANCE instead of HELLO gets the frame shown now and is done. The
+viewer stays connected and the guest hears nothing of it: screenshots no longer close
+the window for a moment. The next viewer now also waits as an accepted connection, so
+the relay thread no longer spins while two are there. Applies after 0001-0016.
+
+--- a/device/src/present.rs
++++ b/device/src/present.rs
+@@ -36,6 +36,7 @@
+ const DLP_RELEASE: u32 = 3;
+ const DLP_PRESENTED: u32 = 4;
+ const DLP_OUTPUT: u32 = 5;
++const DLP_GLANCE: u32 = 6;
+ const DLP_IMPORT: u32 = 0x81;
+ const DLP_PRESENT: u32 = 0x82;
+ const DLP_DESTROY: u32 = 0x83;
+@@ -120,6 +121,9 @@
+ pub struct ViewerLink {
+     listener: OwnedFd,
+     viewer: Option<OwnedFd>,
++    /// Connected, but not the viewer: it hasn't said yet what it wants, or it wants to
++    /// be the next viewer.
++    waiting: Option<OwnedFd>,
+     /// Buffer ids IMPORTed to the current viewer.
+     imported: HashSet<u32>,
+     /// Presented to the current viewer and not yet released by it.
+@@ -189,27 +193,91 @@
+     finish(v)
+ }
+ 
++/// Host times: the guest's clock is not this one, so the viewer's latencies are
++/// measured from when the backend received the frame.
++fn present_msg(id: u32, seq: u64, t_recv: u64) -> Vec<u8> {
++    let mut v = msg(DLP_PRESENT);
++    put32(&mut v, id);
++    put32(&mut v, 0);
++    put64(&mut v, seq);
++    put64(&mut v, t_recv);
++    put64(&mut v, t_recv);
++    finish(v)
++}
++
++/// Send one packet, with fds. Never blocks.
++fn send_to(to: &OwnedFd, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
++    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
++    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
++    m.msg_iov = &mut iov;
++    m.msg_iovlen = 1;
++    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) } as usize;
++    let mut cbuf = vec![0u8; space];
++    if !fds.is_empty() {
++        m.msg_control = cbuf.as_mut_ptr() as *mut _;
++        m.msg_controllen = space as _;
++        unsafe {
++            let c = libc::CMSG_FIRSTHDR(&m);
++            (*c).cmsg_level = libc::SOL_SOCKET;
++            (*c).cmsg_type = libc::SCM_RIGHTS;
++            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
++            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c) as *mut RawFd, fds.len());
++        }
++    }
++    let n = unsafe { libc::sendmsg(to.as_raw_fd(), &m, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
++    if n == data.len() as isize { Ok(()) } else { Err(io::Error::last_os_error()) }
++}
++
+ impl ViewerLink {
+-    /// The fds worth waiting on: the listener, and the viewer if any.
++    /// The fds worth waiting on: the listener, unless its next client would have to
++    /// wait anyway, and the viewer if any.
+     pub fn poll_fds(&self) -> (RawFd, Option<RawFd>) {
+-        (self.listener.as_raw_fd(), self.viewer.as_ref().map(|v| v.as_raw_fd()))
++        let listener = if self.waiting.is_none() { self.listener.as_raw_fd() } else { -1 };
++        (listener, self.viewer.as_ref().map(|v| v.as_raw_fd()))
+     }
+ 
+     pub fn connected(&self) -> bool {
+         self.viewer.is_some()
+     }
+ 
++    /// Take the next client. The one that says HELLO becomes the viewer once there is
++    /// none; one that says GLANCE gets the frame shown now and is done.
+     fn accept(&mut self) {
+-        if self.viewer.is_some() {
+-            return;
++        if self.waiting.is_none() {
++            let fd = unsafe {
++                libc::accept4(self.listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(),
++                              libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
++            };
++            if fd < 0 {
++                return;
++            }
++            self.waiting = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+         }
+-        let fd = unsafe {
+-            libc::accept4(self.listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(),
+-                          libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
+-        };
+-        if fd >= 0 {
++        let Some(w) = &self.waiting else { return };
++        let mut b = [0u8; 8];
++        let n = unsafe { libc::recv(w.as_raw_fd(), b.as_mut_ptr() as *mut _, b.len(), libc::MSG_DONTWAIT | libc::MSG_PEEK) };
++        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
++            return; // it has said nothing yet
++        }
++        if n < 8 {
++            self.waiting = None;
++        } else if get32(&b, 0) == DLP_GLANCE {
++            let w = self.waiting.take().unwrap();
++            // Take its message: closing a socket with one unread cuts off what we sent.
++            unsafe { libc::recv(w.as_raw_fd(), b.as_mut_ptr() as *mut _, b.len(), libc::MSG_DONTWAIT) };
++            // The viewer and the guest don't hear of it. The guest may draw into this
++            // buffer again two frames later; a client that reads it at once is quicker.
++            if let Some(c) = &self.current {
++                log::debug!("present: a glance at buffer {}", c.id);
++                let fds = vec![c.fd.as_raw_fd(); c.desc.n_planes as usize];
++                let t = now_ns();
++                if send_to(&w, &import_msg(c.id, &c.desc), &fds).is_ok() {
++                    let _ = send_to(&w, &present_msg(c.id, c.seq, t), &[]);
++                }
++            }
++        } else if self.viewer.is_none() {
+             log::info!("present: viewer connected");
+-            self.viewer = Some(unsafe { OwnedFd::from_raw_fd(fd) });
++            self.viewer = self.waiting.take();
+             self.imported.clear();
+             self.held.clear();
+             self.doomed.clear();
+@@ -362,28 +430,7 @@
+     /// Send one packet to the viewer, with fds. False if it could not take it.
+     fn send(&mut self, data: &[u8], fds: &[RawFd]) -> bool {
+         let Some(v) = &self.viewer else { return false };
+-        let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
+-        let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+-        m.msg_iov = &mut iov;
+-        m.msg_iovlen = 1;
+-        let space = unsafe { libc::CMSG_SPACE((fds.len() * std::mem::size_of::<RawFd>()) as u32) } as usize;
+-        let mut cbuf = vec![0u8; space];
+-        if !fds.is_empty() {
+-            m.msg_control = cbuf.as_mut_ptr() as *mut _;
+-            m.msg_controllen = space as _;
+-            unsafe {
+-                let c = libc::CMSG_FIRSTHDR(&m);
+-                (*c).cmsg_level = libc::SOL_SOCKET;
+-                (*c).cmsg_type = libc::SCM_RIGHTS;
+-                (*c).cmsg_len = libc::CMSG_LEN((fds.len() * std::mem::size_of::<RawFd>()) as u32) as _;
+-                std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c) as *mut RawFd, fds.len());
+-            }
+-        }
+-        let n = unsafe { libc::sendmsg(v.as_raw_fd(), &m, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+-        if n == data.len() as isize {
+-            return true;
+-        }
+-        let e = io::Error::last_os_error();
++        let Err(e) = send_to(v, data, fds) else { return true };
+         if e.kind() == io::ErrorKind::WouldBlock {
+             self.stats.viewer_busy += 1;
+         } else {
+@@ -406,15 +453,7 @@
+             }
+             self.imported.insert(id);
+         }
+-        // Host times: the guest's clock is not this one, so the viewer's
+-        // latencies are measured from when the backend received the frame.
+-        let mut v = msg(DLP_PRESENT);
+-        put32(&mut v, id);
+-        put32(&mut v, 0);
+-        put64(&mut v, seq);
+-        put64(&mut v, t_recv);
+-        put64(&mut v, t_recv);
+-        if !self.send(&finish(v), &[]) {
++        if !self.send(&present_msg(id, seq, t_recv), &[]) {
+             return false;
+         }
+         self.stats.sent += 1;
+@@ -482,6 +521,7 @@
+         let link = ViewerLink {
+             listener,
+             viewer: None,
++            waiting: None,
+             imported: HashSet::new(),
+             held: HashSet::new(),
+             doomed: HashSet::new(),
+@@ -700,6 +740,38 @@
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    #[test]
++    fn a_glance_leaves_the_viewer_alone() {
++        let (path, mut p, req) = presenter("glance");
++        let link = p.link();
++        let glance = || {
++            let g = viewer(&path);
++            let m = finish(msg(DLP_GLANCE));
++            unsafe { libc::send(g.as_raw_fd(), m.as_ptr() as *const _, m.len(), 0) };
++            let events = link.lock().unwrap().pump();
++            (received(&g), events.len())
++        };
++        assert_eq!(glance(), (vec![], 0)); // nothing to see yet
++        p.present(-1, 1, &req).unwrap();
++        assert_eq!(glance(), (vec![(DLP_IMPORT, 5), (DLP_PRESENT, 5)], 0));
++        let v = viewer(&path);
++        hello(&v);
++        link.lock().unwrap().pump();
++        received(&v);
++        assert_eq!(glance(), (vec![(DLP_IMPORT, 5), (DLP_PRESENT, 5)], 0));
++        assert_eq!(received(&v), []);
++        // The next viewer waits its turn.
++        let next = viewer(&path);
++        hello(&next);
++        link.lock().unwrap().pump();
++        assert_eq!(received(&next), []);
++        drop(v);
++        link.lock().unwrap().pump();
++        link.lock().unwrap().pump();
++        assert_eq!(received(&next), [(DLP_IMPORT, 5), (DLP_PRESENT, 5)]);
++        let _ = std::fs::remove_file(&path);
++    }
++
+     #[test]
+     fn a_new_viewer_gets_the_current_frame() {
+         let (path, mut p, req) = presenter("current");

@@ -1,0 +1,90 @@
+The number of NVKMS' "register surface" by the host's release, not by its table
+
+It is 17 from 570.207 on, not from 580 (checked in NVIDIA's source: 570.211.01, 580.65.06 and
+580.173.02). Hosts with 580.65.06 to 580.173.02 get the 535 table, so the guest's module used 16
+while the backend expected 17, and no buffer could be registered.
+
+--- a/device/src/nvidia/mod.rs
++++ b/device/src/nvidia/mod.rs
+@@ -352,13 +352,13 @@
+ 
+ /// `NvKmsIoctlCommand::NVKMS_IOCTL_REGISTER_SURFACE`, the one that names the
+ /// memory it registers by a file descriptor. The enum is positional and
+-/// `NVKMS_IOCTL_CHECK_LUT_NOTIFIER` precedes it in 580.x and 595.x only
++/// `NVKMS_IOCTL_CHECK_LUT_NOTIFIER` precedes it from 570.207 up to 595.x
+ /// (absent in 535.129.03, removed by 615.71.09): 17 there, 16 elsewhere.
+ /// Matches the guest driver's `nvgpu_nvkms_register_surface_cmd`.
+ fn nvkms_register_surface_cmd(v: Option<abi::version::DriverVersion>) -> u32 {
+     use abi::version::DriverVersion as V;
+     match v {
+-        Some(v) if v >= V::new(580, 0, 0) && v < V::new(615, 0, 0) => 17,
++        Some(v) if v >= V::new(570, 207, 0) && v < V::new(615, 0, 0) => 17,
+         _ => 16,
+     }
+ }
+@@ -1089,6 +1089,8 @@
+     fn register_surface_follows_the_release_enum() {
+         for (v, cmd) in [
+             (V::new(535, 129, 3), 16),
++            (V::new(570, 211, 1), 17),
++            (V::new(580, 65, 6), 17),
+             (V::new(580, 178, 4), 17),
+             (V::new(595, 71, 5), 17),
+             (V::new(595, 104, 2), 17),
+--- a/driver/nvgpu_rmctrl.h
++++ b/driver/nvgpu_rmctrl.h
+@@ -130,16 +130,21 @@
+ }
+ 
+ /*
+- * NvKmsIoctlCommand value of NVKMS_IOCTL_REGISTER_SURFACE for a table's
++ * NvKmsIoctlCommand value of NVKMS_IOCTL_REGISTER_SURFACE for a host driver
+  * release. The enum is positional and NVKMS_IOCTL_CHECK_LUT_NOTIFIER sits
+- * before it in 580.x and 595.x only (absent in 535.129.03, gone again by
+- * 615.71.09), so the command is 17 there and 16 elsewhere. Keyed on the
+- * selected table, so an unknown release gets its nearest older one's number.
++ * before it from 570.207 up to 595.x (absent in 535.129.03, gone again by
++ * 615.71.09), so the command is 17 there and 16 elsewhere. By the release
++ * itself, as in the backend, and not by its table: 570.207 to 580.173.02 get
++ * the 535 one.
+  */
+ static inline u32
+-nvgpu_nvkms_register_surface_cmd(const struct nvgpu_rmctrl_table *t)
++nvgpu_nvkms_register_surface_cmd(const char *version)
+ {
+-	return (t && t->major >= 580 && t->major < 615) ? 17 : 16;
++	unsigned int maj, min, pat;
++
++	if (!version || sscanf(version, "%u.%u.%u", &maj, &min, &pat) != 3)
++		return 16;
++	return (maj > 570 || (maj == 570 && min >= 207)) && maj < 615 ? 17 : 16;
+ }
+ 
+ /* The entry for one command, or NULL. The tables are sorted by command. */
+--- a/driver/virtio_gpu_nv.c
++++ b/driver/virtio_gpu_nv.c
+@@ -797,6 +797,7 @@
+    * such control, and this half sends no segments for them.
+    */
+   const struct nvgpu_rmctrl_table *rmctrl;
++  u32 register_surface_cmd;
+   u32 num_gpus;
+   u32 caps;
+   /* caps was 0: a backend that predates them, served as v0.1 was. */
+@@ -3816,7 +3817,7 @@
+      * descriptor back before the call.
+      */
+     if (le32_to_cpu(outer.cmd) ==
+-            nvgpu_nvkms_register_surface_cmd(nfd->dev->rmctrl) &&
++            nfd->dev->register_surface_cmd &&
+         nested_size >= NVGPU_NVKMS_SURFACE_FD_OFFSET + sizeof(u64)) {
+       u8 *nested = req_buf + sizeof(*req) + sizeof(outer);
+       u32 use_fd;
+@@ -7515,6 +7516,7 @@
+   virtio_cread_bytes(vdev, 0, dev->driver_version, 32);
+   dev->driver_version[31] = '\0';
+   dev->rmctrl = nvgpu_rmctrl_table_for(dev->driver_version);
++  dev->register_surface_cmd = nvgpu_nvkms_register_surface_cmd(dev->driver_version);
+   if (!dev->rmctrl)
+     dev_warn(&vdev->dev,
+              "no RM pointer table for host driver %s; controls whose "
