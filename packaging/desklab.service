@@ -1,0 +1,10 @@
+[Unit]
+Description=desklab's service
+Requires=desklab.socket
+After=desklab.socket
+
+[Service]
+# Without the socket the command and the manager start it themselves, the same way.
+ExecStart=/usr/lib/desklab/desklab-service
+# It ends when nothing uses it, and running VMs go on without it.
+KillMode=process

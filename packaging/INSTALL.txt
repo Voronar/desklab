@@ -1,0 +1,14 @@
+desklab: Linux desktops in virtual machines, on this computer's NVIDIA GPU
+
+You need: Linux on x86-64 with glibc 2.39 or newer, the NVIDIA driver with the open kernel
+modules (535.129.03 or newer), a Wayland desktop, python3 and xorriso. On Ubuntu and Debian take
+the .deb instead, which brings what is missing.
+
+This folder can be anywhere. Start the manager with bin/desklab-manager, or use the command
+bin/desklab. For the menu entry and a command that is found, copy it into ~/.local:
+
+  cp -r bin lib share ~/.local/
+
+The unit files in lib/systemd are for the .deb; the programs work without them.
+To remove it, delete lib/desklab and share/desklab there. Your virtual machines are in
+~/.local/share/desklab.

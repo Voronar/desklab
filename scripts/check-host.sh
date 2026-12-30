@@ -1,60 +1,34 @@
 #!/usr/bin/env bash
-# Can this computer build and run desklab? Changes nothing. Names of missing packages are
-# Ubuntu 26.04's. Exit 1 if something is missing.
+# Can this computer build and run desklab? Changes nothing. Checks only what `nix develop` can't
+# bring: the kernel, the NVIDIA driver, access to devices, the desktop, memory and disk.
+# Exit 1 if something is missing.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-bad=0 pkgs=()
+bad=0
 ok() { printf '  ok    %s\n' "$*"; }
 no() { printf '  NO    %s\n' "$*"; bad=1; }
 warn() { printf '  note  %s\n' "$*"; }
 
-echo "programs, libraries and files"
-need() { # <package> <what> test...
-  local pkg=$1 what=$2; shift 2
-  "$@" >/dev/null 2>&1 || { no "$what (package $pkg)"; pkgs+=("$pkg"); }
-}
-while read -r pkg cmd; do need "$pkg" "$cmd" command -v "$cmd"; done <<'L'
-git git
-patch patch
-gcc gcc
-ninja-build ninja
-pkgconf pkg-config
-glslang-tools glslangValidator
-libwayland-bin wayland-scanner
-xorriso xorriso
-curl curl
-openssh-client ssh-keygen
-qemu-system-x86 qemu-system-x86_64
-qemu-utils qemu-img
-L
-while read -r pkg mod; do need "$pkg" "$mod" pkg-config --exists "$mod"; done <<'L'
-libgtk-3-dev gtk+-3.0
-libslirp-dev slirp
-libvirglrenderer-dev virglrenderer
-libepoxy-dev epoxy
-libpixman-1-dev pixman-1
-libdrm-dev libdrm
-libgbm-dev gbm
-libegl-dev egl
-libgles-dev glesv2
-libwayland-dev wayland-client
-libvulkan-dev vulkan
-wayland-protocols wayland-protocols
-L
-need ovmf "UEFI firmware in /usr/share/OVMF" test -f /usr/share/OVMF/OVMF_CODE_4M.fd
-need python3-venv "python3's ensurepip" python3 -c 'import ensurepip'
-need python3-pip-whl "a pip wheel" python3 -c 'import ensurepip, glob, os, sys
-sys.exit(not (glob.glob(os.path.dirname(ensurepip.__file__) + "/_bundled/pip-*.whl") or glob.glob("/usr/share/python-wheels/pip-*.whl")))'
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || no "Python 3.11 or newer"
-command -v cargo >/dev/null || no "cargo (https://rustup.rs, or package cargo)"
-[ $bad = 0 ] && ok "all there"
-[ ${#pkgs[@]} = 0 ] || printf '\n    sudo apt install %s\n\n' "${pkgs[*]}"
+echo "programs and libraries"
+if [ "${DESKLAB_BUILD_TAG:-}" = nix ]; then ok "in the shell of nix develop"
+elif command -v nix >/dev/null; then warn "not in the shell that has them: run nix develop first"
+else no "no nix (https://nixos.org/download), which brings them all"; fi
+command -v python3 >/dev/null || { echo "  the next checks need python3: run this in nix develop"; exit 1; }
+
+echo "kernel"
+# QEMU asks KVM for this (honor-guest-pat=on) and stops without it. 213 is
+# KVM_CAP_DISABLE_QUIRKS2, bit 9 KVM_X86_QUIRK_IGNORE_GUEST_PAT.
+if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then warn "$(uname -r); KVM can't be asked, see devices"
+elif python3 -I -c 'import fcntl
+with open("/dev/kvm", "rb+", 0) as f: raise SystemExit(not fcntl.ioctl(f, 0xAE03, 213) & 1 << 9)' 2>/dev/null
+then ok "$(uname -r), KVM can keep the guest's memory types"
+else no "$(uname -r): KVM can't keep the guest's memory types (honor-guest-pat); works with Linux 7.0"; fi
 
 echo "NVIDIA driver"
 read -r level text < <(python3 -I "$root/cli/driver.py")
 case $level in ok) ok "$text" ;; note) warn "$text" ;; *) no "${text:-could not run cli/driver.py}" ;; esac
-ls /usr/share/egl/egl_external_platform.d/*nvidia* >/dev/null 2>&1 && ok "EGL platform files" ||
-  no "/usr/share/egl/egl_external_platform.d has no NVIDIA files (part of the driver's packages)"
+case $(nvidia-smi 2>&1) in *mismatch*)
+  warn "the NVIDIA libraries were updated and the loaded driver wasn't: until you restart the computer, VMs work, but the manager and other new GPU programs don't" ;; esac
 
 echo "devices"
 for d in /dev/kvm /dev/nvidiactl /dev/nvidia0 /dev/dri/renderD128; do

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=desklab
+Comment=Linux desktops in virtual machines, on this computer's NVIDIA GPU
+Exec=desklab-manager
+Icon=desklab
+StartupWMClass=desklab-manager
+Categories=System;Emulator;
+Keywords=virtual machine;vm;nvidia;gpu;

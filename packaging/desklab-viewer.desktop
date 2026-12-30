@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=desklab virtual machine
+Comment=The window of a virtual machine; the manager opens it
+Exec=desklab-manager
+Icon=desklab
+StartupWMClass=desklab-viewer
+NoDisplay=true

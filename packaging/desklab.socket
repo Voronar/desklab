@@ -1,0 +1,10 @@
+[Unit]
+Description=desklab: virtual machines on this computer's NVIDIA GPU
+
+[Socket]
+ListenStream=%t/desklab/api.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
